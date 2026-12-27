@@ -4,8 +4,11 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { rememberPreference } from "./auto-memory";
+import { identityContext, identityForTool, identityQuestion, setIdentityTurn } from "./identity";
 import { openWeaveDb, type WeaveEnv } from "../store/db";
 import { defaultDataDir, readPointer, readSettings } from "./location";
+import { turnBaseline } from "../store/dao";
 import { ensureSchema } from "../store/migrate";
 import { DEFAULT_LEASE_NAME, DEFAULT_LEASE_TTL_MS, createLeaseGuard, describeLease } from "../store/lease";
 import { SCHEMA_SQL } from "../store/schema";
@@ -13,7 +16,7 @@ import { buildWeaveCommand, type CommandDeps } from "./commands";
 import { buildSections, registerSections, waitFor, type RegisteredSection, type SectionHost } from "./sections";
 import { WeaveService, defaultConfig, type WeaveConfig } from "./service";
 import { buildRpcDescriptors, invokeRpc } from "./rpc";
-import { buildTools, type ToolExec, type WeaveTool } from "./tools";
+import { buildTools, sessionIdOf, type ToolExec, type WeaveTool } from "./tools";
 import { buildTurnNotice } from "./turn-notice";
 
 export interface WeavePlugin {
@@ -291,6 +294,7 @@ export function openService(
 type PreStepDecision = { kind: string; messages: unknown[]; [key: string]: unknown };
 
 type PreStepPayload = {
+  sessionId?: unknown;
   agent?: unknown;
   messages?: unknown[];
   turn?: number;
@@ -298,23 +302,21 @@ type PreStepPayload = {
 };
 
 function textFromTurnMessages(messages: unknown[]): string {
-  const out: string[] = [];
-  for (const raw of messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const raw = messages[i];
     if (!raw || typeof raw !== "object") continue;
-    const message = raw as { role?: unknown; content?: unknown };
+    const message = raw as { role?: unknown; content?: unknown; source?: { kind?: unknown; form?: unknown } };
     if (message.role !== "user") continue;
-    if (typeof message.content === "string") {
-      out.push(message.content);
-      continue;
-    }
-    if (!Array.isArray(message.content)) continue;
-    for (const block of message.content) {
-      if (block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
-        out.push((block as { text: string }).text);
-      }
-    }
+    const source = `${message.source?.kind ?? ""}/${message.source?.form ?? ""}`;
+    if (/runtime-context|memweave/i.test(source)) continue;
+    if (/compact|checkpoint/i.test(source)) return "";
+    const text = typeof message.content === "string" ? message.content : Array.isArray(message.content)
+      ? message.content.filter((b) => b && (!b.type || b.type === "text") && typeof b.text === "string")
+          .map((b) => b.text).join("\n")
+      : "";
+    return /^This is an automatically generated checkpoint/.test(text.trimStart()) ? "" : text.trim();
   }
-  return out.join("\n");
+  return "";
 }
 
 /**
@@ -360,8 +362,7 @@ export function appendTurnNotice(service: WeaveService, agent: unknown, warn: (m
   if (since === undefined) return false;
   try {
     const cfg = service.config.governance?.turnNotice ?? { enabled: true };
-    const a = agent as { id?: unknown; session?: { id?: unknown } };
-    const sessionId = String(a.session?.id ?? a.id ?? "") || undefined;
+    const sessionId = sessionIdOf({ agent });
     const notice = buildTurnNotice(service.env, since, service.config.promptLang ?? "zh", cfg, sessionId);
     if (!notice.enabled) return false;
     // 同一轮里 turn-stopping 可能再次触发：窗口前移，避免重复计数。
@@ -443,7 +444,7 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
   }
 
   // 按 sessionId 管理状态（不再按 agent 对象），LRU 500
-  const stateBySession = new Map<string, { initialized: boolean; baseline: Map<string, number>; lastAccess: number }>();
+  const stateBySession = new Map<string, { project: string; db: WeaveEnv["db"]; baseline: Map<string, number>; lastAccess: number }>();
   
   const dispose = eventContext.on.call(ctx, "agent/pre-step", async (raw, next) => {
     const decision = await next() as PreStepDecision;
@@ -451,72 +452,37 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
     const input = raw as PreStepPayload;
     if (!input.agent || typeof input.agent !== "object") return decision;
     
-    const agent = input.agent as { id?: unknown; session?: { id?: unknown } };
-    const sessionId = String(agent.session?.id ?? agent.id ?? "");
+    const agent = input.agent as { id?: unknown; sessionId?: unknown; project?: unknown; session?: { id?: unknown; project?: unknown } };
+    const sessionId = sessionIdOf({ agent, sessionId: input.sessionId });
+    const project = [agent.session?.project, agent.project].find((p): p is string => typeof p === "string" && !!p.trim())?.trim();
+    const messages = Array.isArray(input.messages) && input.messages.length ? input.messages : decision.messages;
     if (!sessionId) {
       warn("agent/pre-step: sessionId missing");
       return decision;
     }
 
-    if (input.step !== 1) {
-      // 同一轮里 step ≥ 2 必然紧跟工具结果（纯文本回复会结束本轮），连续工具数 = step − 1
-      // 支持恢复会话（step>1 但无 state 时补一次 S2）
-      const state = stateBySession.get(sessionId);
-      if (!state && decision.kind === "enter") {
-        // 没有 state 但需要进入：补一次初始化注入
-        service.logger?.info(`pre-step: step=${input.step} kind=${decision.kind} but no state,补注入 sessionId=${sessionId}`);
-        const turnNo = service.beginTurn(sessionId);
-        try {
-          const turn = await service.renderTurnAsync({
-            sessionId,
-            first: true,
-            replay: false,
-            query: textFromTurnMessages(Array.isArray(input.messages) ? input.messages : []) || undefined,
-            baseline: new Map(),
-            turn: turnNo,
-          });
-          const newState = {
-            initialized: true,
-            baseline: new Map(service.listMemory({}).map((entry) => [entry.id, entry.updatedAt])),
-            lastAccess: Date.now(),
-          };
-          stateBySession.set(sessionId, newState);
-          // LRU
-          if (stateBySession.size > 500) {
-            let oldest: string | null = null;
-            let oldestTime = Infinity;
-            for (const [sid, s] of stateBySession.entries()) {
-              if (s.lastAccess < oldestTime) {
-                oldestTime = s.lastAccess;
-                oldest = sid;
-              }
-            }
-            if (oldest && oldest !== sessionId) stateBySession.delete(oldest);
-          }
-          
-          if (turn.inject) {
-            const sections = [
-              ...(turn.s2 ? [{ name: "memweave:s2-snapshot", text: turn.s2 }] : []),
-              ...(turn.s3 ? [{ name: "memweave:s3-dynamic", text: turn.s3 }] : []),
-            ];
-            if (sections.length > 0) {
-              const text = "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" +
-                sections.map((section) => section.text).join("\n\n");
-              const contextMessage = {
-                id: randomUUID(),
-                role: "user",
-                content: [{ type: "text", text }],
-                source: { kind: "runtime-context", form: "snapshot", sections },
-              };
-              return { ...decision, messages: [...decision.messages, contextMessage] };
-            }
-          }
-        } catch (error) {
-          warn("agent/pre-step补注入失败: " + String(error));
-        }
-        return decision;
-      }
-      
+    if (service.paused) {
+      setIdentityTurn(service, sessionId);
+      return decision;
+    }
+    const query = textFromTurnMessages(messages);
+    if (input.step === 1) setIdentityTurn(service, sessionId, identityQuestion(query));
+    const identity = identityForTool(service, sessionId);
+    if (identity) {
+      stateBySession.delete(sessionId);
+      if (input.step !== 1 && decision.messages.some(m => (m as { source?: { sections?: Array<{ name?: string }> } } | null)?.source?.sections?.some(s => s.name === "memweave:identity"))) return decision;
+      const text = "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" + JSON.stringify(identityContext(service, identity, sessionId));
+      return { ...decision, messages: [...decision.messages, {
+        id: randomUUID(), role: "user", content: [{ type: "text", text }],
+        source: { kind: "runtime-context", form: "snapshot", sections: [{ name: "memweave:identity", text }] },
+      }] };
+    }
+    // 显式空串仅代表全局；只有直接 API 省略 project 才是不限项目。
+    const scope = { project: project ?? "" };
+    const previous = stateBySession.get(sessionId);
+    const state = previous?.project === scope.project && previous.db === service.env.db ? previous : undefined;
+    const reason = previous && !state ? "scope_reset" : !state ? "initial" : "continuation";
+    if (input.step !== 1 && state) {
       try {
         const hint = reflectHint(service, input.agent as object, input.step);
         if (hint) return { ...decision, messages: [...decision.messages, hint] };
@@ -529,17 +495,23 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
     reflectHinted.delete(input.agent as object);
     turnStartByAgent.set(input.agent as object, Date.now());
 
-    const state = stateBySession.get(sessionId);
     const turnNo = service.beginTurn(sessionId);
     try {
+      if (input.step === 1 && Array.isArray(input.messages)) await rememberPreference(service, input.messages, sessionId, turnNo);
+    } catch {
+      warn("Auto preference failed; continuing turn injection");
+    }
+    try {
       // 压缩后重放快照 + 本会话写过的 / 查过的项目
-      const replay = !!state?.initialized && service.config.replay?.enabled !== false &&
-        needsReplay(Array.isArray(input.messages) ? input.messages : []);
+      const replay = !!state && service.config.replay?.enabled !== false && needsReplay(messages);
+      const db = service.env.db;
+      const baseline = turnBaseline(service.env);
       const turn = await service.renderTurnAsync({
+        ...scope,
         sessionId,
-        first: !state || !state.initialized || replay,
+        first: !state || replay,
         replay,
-        query: textFromTurnMessages(Array.isArray(input.messages) ? input.messages : []) || undefined,
+        query: textFromTurnMessages(messages) || undefined,
         baseline: state?.baseline ?? new Map(),
         turn: turnNo,
       });
@@ -549,11 +521,12 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
         ...(turn.s2 ? [{ name: "memweave:s2-snapshot", text: turn.s2 }] : []),
         ...(turn.s3 ? [{ name: "memweave:s3-dynamic", text: turn.s3 }] : []),
       ];
-      const newState = {
-        initialized: true,
-        baseline: new Map(service.listMemory({}).map((entry) => [entry.id, entry.updatedAt])),
-        lastAccess: Date.now(),
-      };
+      service.logger?.info("[Injection] pre-step", {
+        scope: project ? "project" : "global_only",
+        reason: replay ? "compact_replay" : reason,
+        outcome: sections.length ? "injected" : "empty",
+      });
+      const newState = { ...scope, db, baseline, lastAccess: Date.now() };
       stateBySession.set(sessionId, newState);
       
       // LRU 500

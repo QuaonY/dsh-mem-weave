@@ -4,9 +4,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import plugin, { needsReplay } from "../src/host/index";
+import plugin, { needsReplay, buildTools } from "../src/host/index";
 
 type Handler = (payload: unknown, next?: () => unknown) => unknown;
 type Msg = { role: string; content: Array<{ type?: string; text: string }>; source?: { kind: string; form?: string; sections?: Array<{ name: string }> } };
@@ -44,6 +44,69 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+describe("身份问答与普通召回隔离", () => {
+  it("截图问法隔离画像、账号和履历；普通问题恢复召回", async () => {
+    const service = plugin.runtime()!.service;
+    const agent = { session: { id: "identity-session" } };
+    if (service.config.profile) service.config.profile.enabled = true;
+    await service.remember({ level: "user", content: "账号 node77，喜欢两列 Excel 表" }, "human");
+    await service.remember({ level: "fact", content: "履历：维护 orioncache" }, "human");
+    await service.updatePersona({ userName: "阿宁", selfNamePro: "小满", enabled: true }, "human");
+    const tools = buildTools(service);
+    const call = (name: string, args: Record<string, unknown>) => tools.find(t => t.descriptor.name === name)!.handler(args, { agent });
+    const text = JSON.stringify(await turn(agent, [user("我是谁你知道吗？你是谁你知道吗？")], 1));
+    expect(text).toContain("阿宁");
+    expect(text).toContain("小满");
+    expect(text).not.toMatch(/node77|orioncache|Excel/);
+    const recall = await call("weave_recall", { query: "用户身份 称呼 自我介绍 是谁" });
+    expect(recall).toMatchObject({ hits: [], mode: "identity", user: { realIdentityVerified: false } });
+    expect(await call("weave_user_profile", { format: "brief" })).toMatchObject({ mode: "identity" });
+    expect(JSON.stringify(await turn(agent, [user("orioncache 履历")], 2))).toContain("维护 orioncache");
+    expect(await call("weave_user_profile", { format: "brief" })).not.toHaveProperty("mode", "identity");
+  });
+
+  it.each(["我叫什么名字？", "请问，我的名字是什么？", "你还记得我叫什么名字吗？", "你应该怎么称呼我？", "What's my name?"])("%s 只取称呼，不注入履历", async query => {
+    const service = plugin.runtime()!.service;
+    await service.remember({ level: "user", content: "履历 ZX77" }, "human");
+    const out = await turn({ sessionId: "names" }, [user(query)], 1);
+    expect(out[0].source?.sections?.[0].name).toBe("memweave:identity");
+    expect(JSON.stringify(out)).not.toContain("ZX77");
+    const recall = buildTools(service).find(t => t.descriptor.name === "weave_recall")!;
+    expect(await recall.handler({ query })).toMatchObject({ mode: "identity", hits: [], user: { realIdentityVerified: false } });
+  });
+
+  it("同一助手不同会话的画像和召回按真实会话隔离", async () => {
+    const service = plugin.runtime()!.service;
+    const tools = buildTools(service);
+    const a = { id: "shared", sessionId: " a " };
+    const b = { id: "shared", sessionId: "b" };
+    await turn(a, [user("我是谁？")], 1);
+    await turn(b, [user("查履历")], 1);
+    for (const name of ["weave_user_profile", "weave_recall"]) {
+      const tool = tools.find(t => t.descriptor.name === name)!;
+      expect(await tool.handler({ query: "履历" }, { agent: a })).toMatchObject({ mode: "identity" });
+      expect(await tool.handler({ query: "履历" }, { agent: b })).not.toHaveProperty("mode", "identity");
+    }
+  });
+
+  it("空白嵌套 ID 回退到顶层数字 ID，画像与注入保持一致", async () => {
+    const agent = { session: { id: " " }, sessionId: "fallback", id: "shared" };
+    const messages = [user("我叫什么名字？")];
+    await handlers.get("agent/pre-step")!({ agent, sessionId: 0, messages, step: 1 }, () => ({ kind: "enter", messages }));
+    const tool = buildTools(plugin.runtime()!.service).find(t => t.descriptor.name === "weave_user_profile")!;
+    expect(await tool.handler({}, { sessionId: "0" })).toMatchObject({ mode: "identity" });
+    expect(await tool.handler({}, { agent })).not.toHaveProperty("mode", "identity");
+  });
+
+  it("默认称呼不是身份；停用人格不提供旧自称", async () => {
+    const service = plugin.runtime()!.service;
+    const tool = buildTools(service).find(t => t.descriptor.name === "weave_recall")!;
+    expect(await tool.handler({ query: "我是谁？" })).toMatchObject({ user: { configuredAddressing: [], realIdentityVerified: false } });
+    await service.updatePersona({ enabled: false, selfNamePro: "旧人格" }, "human");
+    expect(await tool.handler({ query: "你是谁？" })).toMatchObject({ assistant: { personaEnabled: false, configuredPersonaNames: [] } });
+  });
+});
+
 describe("needsReplay 判定", () => {
   it("无压缩标记 → 不重放（宿主只传增量消息时不误判）", () => {
     expect(needsReplay([user("hi")])).toBe(false);
@@ -56,10 +119,94 @@ describe("needsReplay 判定", () => {
   });
 });
 
+describe("首轮与恢复召回", () => {
+  it("同步首轮与异步重放降级都保留预算内的 S3", async () => {
+    const service = plugin.runtime()!.service;
+    await service.remember({ level: "fact", content: "orioncache 使用蓝色节点" }, "human");
+    service.config.budget.recallMaxItems = 1;
+    const sync = vi.spyOn(service, "recall");
+    const input = { sessionId: "sync", first: true, baseline: new Map(), query: "orioncache" };
+    expect(service.renderTurn(input).s3).toContain("蓝色节点");
+    vi.spyOn(service, "recallAsync").mockRejectedValueOnce(new Error("offline"));
+    expect((await service.renderTurnAsync({ ...input, replay: true })).s3).toContain("蓝色节点");
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(sync).toHaveBeenLastCalledWith("orioncache", expect.objectContaining({ limit: 1 }));
+  });
+
+  it("只用最新用户文本，隔离同一 agent 的不同会话及项目，不从消息推断项目", async () => {
+    const service = plugin.runtime()!.service;
+    await service.remember({ level: "user", content: "偏好简明回答" }, "human");
+    await service.remember({ level: "fact", content: "orioncache 使用蓝色节点", project: "blue" }, "human");
+    await service.remember({ level: "project", content: "红色节点只供另一个项目使用", project: "red" }, "human");
+    const recall = vi.spyOn(service, "recallAsync");
+    const a = { id: "shared", session: { id: "a", project: "blue" } };
+    const first = await turn(a, [user("历史"), user("orioncache project:red")], 1);
+    expect(recall).toHaveBeenLastCalledWith("orioncache project:red", expect.objectContaining({ project: "blue" }));
+    expect(first[0].content[0].text).toContain("蓝色节点");
+    expect(first[0].content[0].text).not.toContain("红色节点");
+    const replay = await turn(a, [...first, checkpoint(), user("orioncache"), { ...user("提示"), source: { kind: "memweave" } }], 2);
+    expect(replay[0].source?.sections?.map((s) => s.name)).toEqual(["memweave:s2-snapshot", "memweave:s3-dynamic"]);
+    expect(recall).toHaveBeenLastCalledWith("orioncache", expect.objectContaining({ project: "blue" }));
+    const other = await turn({ id: "shared", sessionId: "b" }, [user("project:red")], 1);
+    expect(other[0].source?.sections?.[0].name).toBe("memweave:s2-snapshot");
+    expect(recall.mock.calls.at(-1)?.[1]?.project).toBe("");
+    expect(service.currentTurn("b")).toBe(1);
+    expect(replay[0].content[0].text).toContain("蓝色节点");
+  });
+
+  it("同会话切换作用域重建快照，未知项目只召回和重放全局", async () => {
+    const service = plugin.runtime()!.service;
+    const session = { id: "switch", project: "blue" };
+    const agent = { session };
+    service.config.profile = { ...service.config.profile!, enabled: true, injectToS2: true };
+    await service.remember({ level: "user", project: "blue", content: "我喜欢蓝组专属界面" }, "human");
+    await service.remember({ level: "fact", project: "blue", content: "准备报告" }, "agent", {
+      dueAt: new Date(Date.now() + 86400000).toISOString(), promiseLabel: "蓝组专属约定",
+    });
+    await service.remember({ level: "user", content: "全局常驻" }, "human");
+    await service.remember({ level: "fact", content: "orioncache 公共节点" }, "human");
+    await service.remember({ level: "project", project: "blue", content: "orioncache 蓝组专属" }, "agent", { sessionId: session.id, turn: 1 });
+    service.noteSessionProject(session.id, "blue");
+    await service.remember({ level: "project", project: "red", content: "红组专属" }, "human");
+    const run = async (n: number, replay = false) => JSON.stringify(await turn(agent, [...(replay ? [checkpoint()] : []), user("orioncache")], n));
+    expect(await run(1)).toContain("蓝组专属约定");
+    session.project = "red";
+    const red = await run(2);
+    expect(red).toContain("红组专属");
+    expect(red).not.toContain("蓝组专属");
+    session.project = " ";
+    const global = await run(3);
+    expect(global).toContain("全局常驻");
+    expect(global).toContain("公共节点");
+    expect(global).not.toContain("专属");
+    await service.remember({ level: "fact", project: "red", content: "后续专属" }, "human");
+    expect(await run(4)).not.toContain("专属");
+    const replay = await run(5, true);
+    expect(replay).toContain("全局常驻");
+    expect(replay).not.toMatch(/专属|blue/);
+    expect(service.recall("orioncache").some(h => h.entry.project === "blue")).toBe(true);
+  });
+
+  it("暂停时恢复不消耗首轮，恢复和后续基线不调用 listMemory({})", async () => {
+    const service = plugin.runtime()!.service;
+    await service.remember({ level: "user", content: "偏好简明回答" }, "human");
+    const list = vi.spyOn(service, "listMemory");
+    const agent = { session: { id: "restored" } };
+    const resume = () => handlers.get("agent/pre-step")!({ agent, step: 3 }, () => ({ kind: "enter", messages: [user("偏好")] }));
+    service.paused = true;
+    expect(await resume()).toMatchObject({ messages: [user("偏好")] });
+    service.paused = false;
+    const restored = await resume() as { messages: Msg[] };
+    expect(restored.messages[1]?.source?.sections?.[0].name).toBe("memweave:s2-snapshot");
+    await turn(agent, [user("继续")], 2);
+    expect(list).not.toHaveBeenCalledWith({});
+  });
+});
+
 describe("压缩后重放", () => {
   it("压缩后下一轮重发 S2，附本会话写过的记忆和查过的项目", async () => {
     const service = plugin.runtime()!.service;
-    const agent = { id: "a1", session: { id: "s-replay" } };
+    const agent = { id: "a1", session: { id: "s-replay", project: "忆织" } };
     await service.remember({ level: "user", content: "主人喜欢简洁回复" }, "human");
     const first = await turn(agent, [user("你好")], 1);
     expect(first.length).toBe(1);

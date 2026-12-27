@@ -133,9 +133,69 @@ describe("包含度判据（把关第 ③ 步调标准，不加门）", () => {
     expect(b.verdict).toBe("accepted");
   });
 
-  it("新版更全（完整包含旧条目且长 1.3 倍）→ 进 L2 候选，不吞新内容", async () => {
+  it("原文逐字保留的低风险补充自动修订，可撤销", async () => {
     const a = await service.remember({ level: "fact", content: "团子是橘猫" }, "agent");
     const b = await service.remember({ level: "fact", content: "团子是橘猫，三岁，最爱吃冻干和猫条" }, "agent");
+    expect(b).toMatchObject({ id: a.id, verdict: "accepted" });
+    expect(listCandidates(env, "pending")).toHaveLength(0);
+    expect(service.getMemory(a.id!)?.content).toBe("团子是橘猫，三岁，最爱吃冻干和猫条");
+    expect((await service.undo(service.undoList().find(u => u.action === "memory.update")!.id)).ok).toBe(true);
+    expect(service.getMemory(a.id!)?.content).toBe("团子是橘猫");
+  });
+
+  it("并发低风险补充只修订一次，所有调用返回同一记忆", async () => {
+    const a = await service.remember({ level: "fact", content: "团子是橘猫" }, "agent");
+    const results = await Promise.all(Array.from({ length: 8 }, () =>
+      service.remember({ level: "fact", content: "团子是橘猫，三岁，最爱吃冻干和猫条" }, "agent")));
+    for (const r of results) expect(r).toMatchObject({ ok: true, verdict: "accepted", id: a.id });
+    expect(service.undoList().filter(u => u.action === "memory.update")).toHaveLength(1);
+    expect(listCandidates(env, "pending")).toHaveLength(0);
+  });
+
+  it("裁决故障回滚正文、候选、审计和撤销，解除故障后可重试", async () => {
+    const a = await service.remember({ level: "fact", content: "团子是橘猫" }, "agent");
+    const before = service.undoList();
+    const audit = service.audit({});
+    env.db.exec(`CREATE TEMP TRIGGER fail_decision BEFORE UPDATE OF verdict ON candidates
+      WHEN NEW.verdict='accepted' BEGIN SELECT RAISE(ABORT, 'decision fault'); END`);
+    const write = () => service.remember({ level: "fact", content: "团子是橘猫，三岁，最爱吃冻干和猫条" }, "agent");
+    expect(await write()).toMatchObject({ ok: false, code: "E_DB", message: expect.stringContaining("decision fault") });
+    expect(service.getMemory(a.id!)?.content).toBe("团子是橘猫");
+    expect(listCandidates(env)).toHaveLength(0);
+    expect(service.undoList()).toEqual(before);
+    expect(service.audit({})).toEqual(audit);
+    env.db.exec("DROP TRIGGER fail_decision");
+    expect(await write()).toMatchObject({ ok: true, verdict: "accepted", id: a.id });
+  });
+
+  it("并发提案按范围、目标、补丁复用；过期重试不重新提醒", async () => {
+    const write = (section: string, content: string) => service.remember({ level: "fact", project: "cats", section, content }, "agent");
+    const proposal = "今天获悉团子是橘猫，三岁";
+    for (const s of ["a", "b"]) await write(s, "团子是橘猫");
+    const repeated = await Promise.all(Array.from({ length: 6 }, () => write("a", proposal)));
+    const id = repeated[0].id!;
+    for (const r of repeated) expect(r).toMatchObject({ id, verdict: "pending" });
+    expect((await write("b", proposal)).id).not.toBe(id);
+    expect((await write("a", "今天获悉团子是橘猫，四岁")).id).not.toBe(id);
+    expect(listCandidates(env)).toHaveLength(3);
+    env.db.prepare("UPDATE candidates SET created_at=? WHERE id=?").run(Date.now() - 31 * DAY, id);
+    expect((await write("a", proposal)).id).toBe(id);
+    expect(service.listCandidates("pending").map(c => c.id)).not.toContain(id);
+    expect(listCandidates(env)).toHaveLength(3);
+  });
+
+  it("严格模式不自动补充，也不允许 agent 绕过正文修改元数据", async () => {
+    const a = await service.remember({ level: "fact", content: "团子是橘猫" }, "human");
+    await service.updatePersona({ strict: true }, "human");
+    const b = await service.remember({ level: "fact", content: "团子是橘猫，三岁，最爱吃冻干和猫条" }, "agent");
+    expect(b.verdict).toBe("pending");
+    expect((await service.revise(a.id!, { keywords: ["猫"] }, "agent")).code).toBe("E_STRICT");
+    expect(service.getMemory(a.id!)?.content).toBe("团子是橘猫");
+  });
+
+  it("非前缀包含仍由人工裁决", async () => {
+    const a = await service.remember({ level: "fact", content: "团子是橘猫" }, "agent");
+    const b = await service.remember({ level: "fact", content: "今天获悉团子是橘猫，三岁" }, "agent");
     expect(b.verdict).toBe("pending");
     const cand = listCandidates(env, "pending").find((c) => c.id === b.id);
     expect(cand?.reason).toBe("revise-need-human");
@@ -143,7 +203,7 @@ describe("包含度判据（把关第 ③ 步调标准，不加门）", () => {
     // 人接受 → 旧条目正文被替换
     const r = await service.decideCandidate(b.id!, "accepted", "human");
     expect(r.ok).toBe(true);
-    expect(service.getMemory(a.id!)?.content).toBe("团子是橘猫，三岁，最爱吃冻干和猫条");
+    expect(service.getMemory(a.id!)?.content).toBe("今天获悉团子是橘猫，三岁");
   });
 
   it("关闭包含度判据 → 回到只有 cosine", async () => {

@@ -2,7 +2,7 @@
 
 [中文](./README.zh-CN.md) · English
 
-**v1.0.4** · MIT · Node ≥ 22.13 · a memory and persona plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
+**v1.0.5** · MIT · Node ≥ 22.13 · a memory and persona plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
 
 MemWeave is what gives DSH a memory. Install it once, and the AI remembers who you are, what you are working on, the mistakes it has made, and the promises it made to you. A new session no longer starts from zero.
 
@@ -19,8 +19,9 @@ MemWeave is what gives DSH a memory. Install it once, and the AI remembers who y
 - **Only what the turn needs**: injection is capped per section, so a bigger memory store does not mean a bigger prompt.
 - **Forgetting that feels human**: rarely used memories fade in ranking, frequently used ones stay sharp, and facts about you never retire.
 - **You stay in control**: the AI can propose memories; editing the persona, changing rules, resolving conflicts and permanent deletion are human-only.
-- **Mistakes are reversible**: writes, edits, merges and consolidation can be undone within 24 hours, all with an audit trail.
-- **Nothing gets written blindly**: secrets are blocked, duplicates merge, contradictions freeze until you decide.
+- **Corrections**: by default, a low-risk correction updates a single ordinary, unfrozen memory with the same semantic key and scope in place. You can undo it under **Governance & audit** (24 hours by default). Review pending proposals and frozen conflicts under **Candidates & conflicts**. Strict mode still requires approval.
+- **Automatic memory** (`write.autoMemory=true`): set it to `false` independently of AI tools. A small set of Chinese statements can record lasting preferences (reply language, style or default editor) and a named project’s package manager. Only normalized values are saved, not the conversation. Only an explicit withdrawal can retract an automatically recorded preference.
+- **Recall from the first turn**: relevant hits can accompany the opening snapshot, within the recall budget.
 - **Promises and dates**: due promises, birthdays, anniversaries and lunar festivals surface ahead of time.
 - **Local by default**: one SQLite file, no uploads, no account, and no external service unless you configure an embedding provider; backup is one click and can be encrypted.
 - **Works after install**: zero runtime dependencies — the package ships the sqlite-vec extension for five platforms, the local inference runtime (transformers + onnxruntime) and vectra; about 70 MB. Model weights download on first use.
@@ -34,7 +35,7 @@ Ranking changes; nothing is deleted.
 - **Half-life per layer**: topics 30 days, facts 90 days, projects 180 days, facts about you and lessons 365 days, rules never decay.
 - **Use reinforces**: memories that keep getting hit can extend their half-life up to 8×.
 - **No echo chamber**: a memory recalled over and over in a short window is ranked down to make room for others.
-- **Tidying up**: long-unused scattered memories are merged into a summary, projects finished six months ago are archived, and every original can be recovered.
+- **Summaries**: if a proposed summary has insufficient coverage, MemWeave skips it by default and keeps the original entries. A strict policy sends it for approval instead.
 
 ### What must never be forgotten
 
@@ -56,7 +57,7 @@ Every hit carries its reason and decay factor, visible in the UI. The semantic r
 DSH is required. You do not need a separate Node.js — DSH brings its own (Node ≥ 22.13).
 
 ```bash
-dsh plugin --profile desktop add https://github.com/QuaonY/dsh-mem-weave/releases/download/v1.0.4/dsh-mem-weave-1.0.4.tgz
+dsh plugin --profile desktop add https://github.com/QuaonY/dsh-mem-weave/releases/download/v1.0.5/dsh-mem-weave-1.0.5.tgz
 ```
 
 `--profile` is the profile you use — usually `desktop` for the desktop app, `web` for the web app. If you already downloaded the tgz, pass the path instead:
@@ -73,7 +74,7 @@ The memory database lives at `$DSH_HOME/memweave/memweave.db` by default and can
 
 ## Usage
 
-- **Nine pages**: Overview, Persona, Memory, User Profile, Candidates & conflicts, Injection & budget, Governance & audit, Backup, Advanced. After each turn, a small card reports what was remembered.
+- **Five navigation groups, nine pages**: Overview, Persona (including User Profile), Memory (including Candidates & Conflicts), Governance (Audit and Injection & Budget), and Settings (Backup & Restore and Advanced Settings). After each turn, a small card reports what was remembered.
 - **Two original personas**: Xiaoman (tsundere, talkative) and Lin He · Night-Shift Repair Shop (quiet, terse). Editable, previewable, versioned, and replaceable with presets.
 - **22 `weave_*` tools** for writing, recalling, consolidating, governance and profiles; anything touching persona, rules or adjudication is read-only or rejected.
 - **In-conversation commands**: `/weave status | reload | preset <id> | strict on|off | dream`, costing no tokens.

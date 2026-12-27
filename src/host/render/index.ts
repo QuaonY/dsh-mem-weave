@@ -106,13 +106,13 @@ export class SessionRenderState {
   }
 
   /** 重放附加块：受 S2 预算约束（snapshotMaxChars 的一半） */
-  replayBlock(host: RenderHost, sessionId: string): string {
+  replayBlock(host: RenderHost, sessionId: string, project?: string): string {
     const en = host.config.promptLang === "en";
     const max = Math.max(200, Math.floor((host.config.budget.snapshotMaxChars ?? 2000) / 2));
     const lines: string[] = [];
     const rawWrites = (this.sessionWrites.get(sessionId) ?? [])
       .map((id) => host.getMemory(id))
-      .filter((e): e is MemoryEntry => !!e && e.status === "active");
+      .filter((e): e is MemoryEntry => !!e && e.status === "active" && inProject(e, project));
     // 重放块同样按隐私策略脱敏（不能因为绕过 recall 就漏掉）
     const writes = host.redactForInject ? host.redactForInject(rawWrites) : rawWrites;
     if (writes.length > 0) {
@@ -120,7 +120,7 @@ export class SessionRenderState {
       // 清洗记忆内容，防止注入攻击
       for (const e of writes) lines.push("- [" + e.level + "] " + sanitizeLine(e.content));
     }
-    const projects = this.sessionProjects.get(sessionId) ?? [];
+    const projects = (this.sessionProjects.get(sessionId) ?? []).filter((p) => project === undefined || p === project);
     if (projects.length > 0) {
       lines.push(en ? "## Projects looked up in this session" : "## 本会话查过的项目");
       for (const p of projects) {
@@ -210,7 +210,7 @@ export function previewWithContext(
     : redactDelta(host, computeDelta(host.env, sessionId, new Map()).filter((d) => !frozenIds.has(d.entry.id)));
 
   let hits: RankedHit[] = [];
-  if (!first && query) {
+  if (query?.trim() && !host.paused) {
     hits = host.recall(query, {
       limit: Math.min(host.config.memory.hitTopK, host.config.budget.recallMaxItems),
     });
@@ -238,7 +238,11 @@ export function previewWithContext(
 }
 
 /** S2 快照取材：soul / user / rules / project 的 active 条目 + tier=core 的 fact/lesson/topic（open 冲突双方便都不注入） */
-export function snapshotItems(host: RenderHost): MemoryEntry[] {
+function inProject(entry: MemoryEntry, project?: string): boolean {
+  return project === undefined || !entry.project || entry.project === project;
+}
+
+export function snapshotItems(host: RenderHost, project?: string): MemoryEntry[] {
   const frozen = openConflictIds(host.env);
   const levels: Level[] = ["soul", "user", "rules", "project"];
   const out: MemoryEntry[] = [];
@@ -248,12 +252,12 @@ export function snapshotItems(host: RenderHost): MemoryEntry[] {
   // 首轮记忆可用性 - 添加 tier=core 的其他层级
   const coreOnlyLevels: Level[] = ["fact", "lesson", "topic"];
   for (const level of coreOnlyLevels) {
-    const coreEntries = host.listMemory({ level, status: "active" }).filter(
+    const coreEntries = host.listMemory({ level, status: "active", coreOnly: true }).filter(
       (e) => !frozen.has(e.id) && e.tier === "core",
     );
     out.push(...coreEntries);
   }
-  return redactEntries(host, out);
+  return redactEntries(host, out.filter((entry) => inProject(entry, project)));
 }
 /**
  * 装配一轮注入：S2 首轮 / S3 后续（delta+召回+原文旁路）。
@@ -266,10 +270,8 @@ export function renderTurn(
 ): { result: RenderResult; inject: boolean; s2: string; s3: string } {
   const t0 = nowMs();
   let hits: RankedHit[] = [];
-  if (!input.first && input.query) {
-    hits = host.recall(input.query, {
-      limit: Math.min(host.config.memory.hitTopK, host.config.budget.recallMaxItems),
-    });
+  if (input.query?.trim() && !host.paused) {
+    hits = host.recall(input.query, recallOptions(host, input));
   }
   const recalledAt = nowMs();
   const out = finishTurn(host, state, input, hits);
@@ -289,8 +291,8 @@ export async function renderTurnAsync(
 ): Promise<{ result: RenderResult; inject: boolean; s2: string; s3: string }> {
   const t0 = nowMs();
   let hits: RankedHit[] = [];
-  if (!input.first && input.query) {
-    const opts = { limit: Math.min(host.config.memory.hitTopK, host.config.budget.recallMaxItems) };
+  if (input.query?.trim() && !host.paused) {
+    const opts = recallOptions(host, input);
     if (host.recallAsync) {
       try {
         hits = await host.recallAsync(input.query, opts);
@@ -343,7 +345,15 @@ function recordInject(
   }
 }
 
+function recallOptions(host: RenderHost, input: TurnInput) {
+  return {
+    limit: Math.min(host.config.memory.hitTopK, host.config.budget.recallMaxItems),
+    ...(input.project !== undefined ? { project: input.project } : {}),
+  };
+}
+
 interface TurnInput {
+  project?: string;
   sessionId: string;
   first: boolean;
   modelHint?: string;
@@ -363,15 +373,17 @@ function finishTurn(
   hits: RankedHit[],
 ): { result: RenderResult; inject: boolean; s2: string; s3: string } {
   // 使用会话级 persona（如果有）
+  hits = hits.filter((hit) => inProject(hit.entry, input.project));
   const personaCfg = host.getPersonaForSession(input.sessionId);
   const frozenIds = openConflictIds(host.env);
   const delta: DeltaChange[] = input.first
     ? []
     : redactDelta(
         host,
-        computeDelta(host.env, input.sessionId, input.baseline).filter((d) => !frozenIds.has(d.entry.id)),
+        computeDelta(host.env, input.sessionId, input.baseline).filter((d) =>
+          !frozenIds.has(d.entry.id) && inProject(d.entry, input.project)),
       );
-  if (!input.first && input.query) {
+  if (input.query?.trim() && !host.paused) {
     // 只读模式下 bumpAccess/logRecall 失败不影响注入
     if (!host.env.readonly) {
       try {
@@ -389,20 +401,20 @@ function finishTurn(
     }
   }
   // 仅关键词与语义两路都空时才走原文旁路（语义路默认关，视为常空）
-  const quotes = !input.first && hits.length === 0 ? quoteLookup(host, input.query ?? "") : [];
+  const quotes = !input.first && input.project === undefined && hits.length === 0 ? quoteLookup(host, input.query ?? "") : [];
   // 约定小节；内容和本会话上次注入的一样就不再注入（同 delta 无变化零注入）
-  const promises = host.config.promise.enabled ? state.promisesFor(input.sessionId, promiseLines(host), input.first) : [];
+  const promises = host.config.promise.enabled ? state.promisesFor(input.sessionId, promiseLines(host, Date.now(), input.project), input.first) : [];
   const result = renderAll({
     persona: personaCfg,
     modelHint: input.modelHint,
     budget: host.config.budget,
-    snapshotItems: input.first ? snapshotItems(host) : [],
+    snapshotItems: input.first ? snapshotItems(host, input.project) : [],
     delta,
     recallHits: hits,
     quotes,
     promises,
-    // 画像只随首轮 S2 注入；后续轮不重复聚合，省掉每轮一次的全库扫描
-    userProfile: input.first ? userProfileBlock(host) : undefined,
+    // 画像汇总所有项目，没有项目过滤接口；有明确作用域时不注入跨项目摘要。
+    userProfile: input.first && input.project === undefined ? userProfileBlock(host) : undefined,
     firstTurn: input.first,
     promptLang: host.config.promptLang,
   });
@@ -429,11 +441,11 @@ function finishTurn(
   }
   const inject = !host.paused;
   let s2 = input.first ? result.s2 : "";
-  // 首轮（含压缩重放）没有 S3：约定小节跟在快照后面
+  // 首轮约定仍跟在快照后，只把预算裁剪后的召回段放入 S3。
   const promiseText = result.segments.find((s) => s.name === "s3-promise")?.text ?? "";
   if (input.first && promiseText) s2 = s2 ? s2 + "\n\n" + promiseText : promiseText;
   if (input.first && input.replay) {
-    const extra = state.replayBlock(host, input.sessionId);
+    const extra = state.replayBlock(host, input.sessionId, input.project);
     if (extra) s2 = s2 ? s2 + "\n\n" + extra : extra;
     // 只读模式下 addLedger 失败不影响注入
     if (!host.env.readonly) {
@@ -445,7 +457,7 @@ function finishTurn(
     }
   }
   // S3 末尾的【待整理】一行（数量变化才出现，每会话每天最多一次）
-  let s3 = input.first ? "" : result.s3;
+  let s3 = input.first ? result.segments.find((s) => s.name === "s3-recall")?.text ?? "" : result.s3;
   if (!input.first) {
     let line = "";
     try {
@@ -469,12 +481,12 @@ function finishTurn(
 }
 
 /** S3 约定小节的行（绝对日期） */
-export function promiseLines(host: RenderHost, now: number = Date.now()): string[] {
+export function promiseLines(host: RenderHost, now: number = Date.now(), project?: string): string[] {
   const tz = host.timeZone();
   const frozen = openConflictIds(host.env);
   const candidates = redactEntries(
     host,
-    host.listMemory({ status: "active" }).filter((e) => !frozen.has(e.id)),
+    host.listMemory({ status: "active", pendingPromise: true }).filter((e) => !frozen.has(e.id) && inProject(e, project)),
   );
   const list = surfacePromises(candidates, now, tz, host.config.promise);
   return list.map((e) => promiseLine(e, now, tz, host.config.promptLang === "en" ? "en" : "zh"));

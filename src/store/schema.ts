@@ -5,7 +5,12 @@
 
 import type { Level } from "../core/types";
 
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 17;
+
+// 每层独立；空字符串与 NULL 同域。归档/stale 也保留槽位，重写时按原 id 恢复。
+export const HASH_SCOPE = ["project", "section", "semantic_key"].map(col => `COALESCE(trim(${col}), '')`);
+export const scopedHashIndex = (table: string): string =>
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_${table}_scoped_hash ON ${table}(hash, ${HASH_SCOPE.join(", ")}) WHERE hash IS NOT NULL`;
 
 /**
  * 记忆 FTS5 建表语句。
@@ -78,8 +83,9 @@ const LAYER_INDEXES = (table: string): string[] => [
   "CREATE INDEX IF NOT EXISTS ix_" + table + "_status_level ON " + table + "(status, importance DESC)",
   "CREATE INDEX IF NOT EXISTS ix_" + table + "_project ON " + table + "(project, status)",
   "CREATE INDEX IF NOT EXISTS ix_" + table + "_updated ON " + table + "(updated_at DESC)",
-  "CREATE UNIQUE INDEX IF NOT EXISTS ux_" + table + "_hash ON " + table + "(hash) WHERE hash IS NOT NULL",
+  scopedHashIndex(table),
   "CREATE INDEX IF NOT EXISTS ix_" + table + "_semkey ON " + table + "(semantic_key) WHERE semantic_key IS NOT NULL",
+  `CREATE INDEX IF NOT EXISTS ix_${table}_scoped_semkey ON ${table}(${HASH_SCOPE.join(", ")}) WHERE status = 'active' AND semantic_key IS NOT NULL`,
   // v6
   "CREATE INDEX IF NOT EXISTS ix_" + table + "_promise ON " + table + "(promise_state, due_at)",
   "CREATE INDEX IF NOT EXISTS ix_" + table + "_anchor ON " + table + "(status) WHERE calendar_anchor IS NOT NULL",
@@ -148,6 +154,7 @@ export const SCHEMA_SQL: string[] = [
     "id TEXT PRIMARY KEY," +
     "level TEXT," +
     "project TEXT," +
+    "section TEXT," +
     "content TEXT," +
     "keywords TEXT," +
     "importance INTEGER," +
@@ -161,7 +168,8 @@ export const SCHEMA_SQL: string[] = [
     "created_at INTEGER," +
     "decided_at INTEGER," +
     "decided_by TEXT," +
-    "patch TEXT" +
+    "patch TEXT," +
+    "valid_to INTEGER" +
     ")",
 
   "CREATE TABLE IF NOT EXISTS conflicts (" +

@@ -1,6 +1,6 @@
 {
   "name": "dsh-mem-weave",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "忆织 MemWeave —— 把记忆编织进人格（记忆 × 人格一体 DSH 插件）",
   "type": "module",
   "main": "lib/index.js",
@@ -12,6 +12,7 @@
   },
   "files": [
     "lib",
+    "!lib/vendor/node_modules/gpt-tokenizer/cjs/fixtures/**",
     "cordis.patch.yml",
     "THIRD_PARTY_NOTICES.md"
   ],

@@ -15,6 +15,8 @@ import {
   archiveMemory,
   insertLink,
   insertMemory,
+  listConflicts,
+  listDistillGroups,
   listMemory,
   newId,
   reviseMemory,
@@ -25,7 +27,7 @@ import { proposeContractReviews } from "./review";
 import type { Contract } from "../core/types";
 import type { PromiseConfig } from "../core/promise";
 import type { SearchTermsConfig } from "../core/terms";
-import { findDistillGroups, termsBacklogCount, type GroupDistillConfig } from "./distill-queue";
+import { findDistillGroups, groupVersion, termsBacklogCount, type GroupDistillConfig } from "./distill-queue";
 import {
   CandidateBudget,
   DEFAULT_BOOST,
@@ -264,6 +266,8 @@ function collect(env: WeaveEnv, now: number, coldMs: number): Collected {
       String(r.memory_id),
     ),
   );
+  const frozen = new Set(listConflicts(env, "open").flatMap((c) => c.contenders.map((t) => t.id)));
+  for (const g of listDistillGroups(env, "open")) for (const id of g.memberIds) frozen.add(id);
   const activeProjects = new Set<string>();
   const projectPool = new Map<string, MemoryEntry[]>();
   for (const level of LEVEL_ORDER) {
@@ -284,7 +288,8 @@ function collect(env: WeaveEnv, now: number, coldMs: number): Collected {
         e.level !== "soul" &&
         e.level !== "user" &&
         e.promiseState !== "pending" &&
-        !e.calendarAnchor &&
+        !e.calendarAnchor && !e.flash && !frozen.has(e.id) && !recalled.has(e.id) &&
+        e.section !== CONSOLIDATED_SECTION && e.section !== DISTILLED_SECTION &&
         now - e.updatedAt >= coldMs;
       if (!foldable) continue;
       if (e.level === "project") {
@@ -306,6 +311,19 @@ function collect(env: WeaveEnv, now: number, coldMs: number): Collected {
 
 /** 把一组条目折叠成一条 topic 摘要：原条目归档并用 merged 边指向摘要；写撤销与审计。返回摘要 id */
 function foldInto(env: WeaveEnv, members: MemoryEntry[], title: string, project: string | null, actor: string, now: number): string {
+  // 手动和定时入口不一定在 withWrite 内；每组摘要、指针、归档与撤销必须一起成功。
+  env.db.exec("SAVEPOINT dream_fold");
+  try {
+    const id = writeFold(env, members, title, project, actor, now);
+    env.db.exec("RELEASE dream_fold");
+    return id;
+  } catch (err) {
+    env.db.exec("ROLLBACK TO dream_fold; RELEASE dream_fold");
+    throw err;
+  }
+}
+
+function writeFold(env: WeaveEnv, members: MemoryEntry[], title: string, project: string | null, actor: string, now: number): string {
   const body = members
     .map((e) => "- [" + e.id + "] " + e.content)
     .join("\n")
@@ -339,7 +357,8 @@ function foldInto(env: WeaveEnv, members: MemoryEntry[], title: string, project:
     memberIds.push(e.id);
   }
   // 撤销留痕：冷合并可回滚（撤摘要 + 还原成员）
-  appendUndo(env, { actor, action: "dream.merge", target: topicId, payload: { summaryId: topicId, memberIds } });
+  const version = groupVersion(env, [topicId, ...memberIds]);
+  appendUndo(env, { actor, action: "dream.merge", target: topicId, payload: { summaryId: topicId, memberIds, version } });
   addAudit(env, {
     actor,
     action: "dream.consolidate",

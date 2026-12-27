@@ -20,7 +20,8 @@ import { DEFAULT_AUTOLINK, autoLink, setSessionTag, type AutoLinkConfig } from "
 import {
   addAudit,
   appendUndo,
-  findActiveByHash,
+  listConflicts,
+  reviseMemory,
   findConflictingSemanticKey,
   getPersona,
   insertCandidate,
@@ -31,8 +32,8 @@ import {
   restoreMemory,
   type CandidateRow,
   type ConflictRow,
+  findScopedByHash,
 } from "./dao";
-import { LAYER_TABLES } from "./schema";
 import { LEVEL_ORDER } from "../core/types";
 
 export interface WriteInput {
@@ -65,6 +66,8 @@ export interface WriteInput {
   sourceWeight?: boolean;
   /** 写入会话标记 `<sessionId>#<turn>` */
   sessionTag?: string | null;
+  /** 宿主隐私检测已命中时，禁止自动替换现有事实。 */
+  isSensitive?: boolean;
   /** 自动建边参数 */
   autoLink?: AutoLinkConfig;
 }
@@ -82,7 +85,7 @@ export function bigramSet(text: string): Set<string> {
  */
 const tfCache = new Map<string, { stamp: string; tf: Map<string, number> }>();
 const bigramCache = new Map<string, { stamp: string; set: Set<string> }>();
-const entryStamp = (e: MemoryEntry): string => `${e.updatedAt}|${e.content.length}`;
+const entryStamp = (e: MemoryEntry): string => `${e.updatedAt}|${e.hash}`;
 
 function cachedTf(e: MemoryEntry): Map<string, number> {
   const stamp = entryStamp(e);
@@ -151,6 +154,7 @@ const DELETE_NATURE = /删除|遗忘|作废|废止|不再有效|撤销|清空|�
 
 /** 纯推测（L3 拒绝） */
 const SPECULATION = /可能|大概|猜测|好像|也许|估计|应该吧/;
+const UNCERTAIN_UPDATE = /不确定|未确定|不清楚|不知道|未知|待定|暂定|似乎|或许|记不清|不记得|疑似|待确认|尚未确认|[?？]|\b(?:maybe|perhaps|unknown|unsure|probably|might|uncertain|tbd)\b/i;
 
 /** 只用内置规则扫描（全部开启） */
 export function scanSensitive(text: string): string | null {
@@ -166,12 +170,14 @@ function specToCandidate(id: string, input: WriteInput, risk: string, reason: st
     id,
     level: input.level,
     project: input.project ?? null,
+    section: input.section ?? null,
     content: input.content,
     keywords: input.keywords ?? [],
     importance: input.importance ?? 3,
     semanticKey: input.semanticKey ?? null,
     evidence: input.evidence ?? [],
     tier: input.tier ?? "hot",
+    validTo: input.validTo ?? null,
     verdict: "pending",
     risk,
     reason,
@@ -190,19 +196,61 @@ export function scanSensitiveContent(text: string, extra?: string[], disabled?: 
 }
 
 
+export function preferenceItem(entry: Pick<WriteInput, "level" | "semanticKey" | "content">): string | undefined {
+  if (entry.level !== "user" || !/^(?:user\.|pref\.)?(?:likes|interests|hobbies|favorites|preferences)$/i.test(entry.semanticKey?.trim() ?? "")) return;
+  const match = /^(?:用户|主人|我)(?:也|还|平时|一直)?(?:喜欢|喜爱|爱好|热爱|偏爱|偏好)\s*([^，。！？；,;?!\n]{1,48})[。！!]?$/.exec(entry.content.trim());
+  const item = match?.[1].trim().toLowerCase();
+  if (!item || /只有|仅限|不|但|最爱|而非|除外|改成|改为|取消|可能|似乎|也许|暂时|今天|这次/.test(item)) return;
+  return item;
+}
+
+export function sameValidity(old: MemoryEntry | null, input: Pick<WriteInput, "validTo">, now = Date.now()): boolean {
+  const end = input.validTo ?? null;
+  if (end !== null && (!Number.isFinite(end) || end <= now)) return false;
+  return !old || (old.validTo === end && (old.validFrom == null || old.validFrom <= now));
+}
+
+// 语义键只是分组提示，不是覆盖授权。只识别已知单值模板或主体不变的明确纠正。
+function singleValueCorrection(old: MemoryEntry, content: string): boolean {
+  const key = old.semanticKey?.trim() ?? "";
+  const both = (pattern: RegExp) => pattern.test(old.content) && pattern.test(content);
+  if (old.level === "user") {
+    if (key === "user.reply.language") return both(/^用户偏好的回复语言：(简体中文|繁体中文|中文|英文|英语|日语|日文)$/);
+    if (key === "user.reply.style") return both(/^用户偏好的回复风格：(简洁|精简|详细|简短|分点|结构化)$/);
+    if (key === "user.editor.default") return both(/^用户默认编辑器：(VS Code|Vim|Neovim|Emacs|Cursor|Qoder|WebStorm|Zed)$/i);
+  }
+  if (old.level === "project" && key === "project.package-manager" && old.project) {
+    const prefix = old.project + " 项目包管理器：";
+    return [old.content, content].every(s => s.startsWith(prefix) && /^(pnpm|npm|yarn|bun)$/.test(s.slice(prefix.length)));
+  }
+  if (old.level !== "project" && old.level !== "fact") return false;
+  if (/^(?:[\w-]+\.)+port$/i.test(key)) {
+    const port = /^(.+?(?:端口|\bport)|端口|port)\s*(?:为|是|[:：=]|改为|改成|更正为|is)?\s*(\d{1,5})[。.]?$/i;
+    const a = port.exec(old.content), b = port.exec(content);
+    return !!a && !!b && a[1] === b[1] && (!!old.project || !/^(?:端口|port)$/i.test(a[1].trim())) &&
+      [a, b].every(m => Number(m[2]) > 0 && Number(m[2]) <= 65535);
+  }
+  return /^(?:[\w-]+\.)+(?:release|ship)$/.test(key) && /^发布只走[^，。；、\n]+$/.test(old.content) &&
+    /^发布改走[^，。；、\n]+$/.test(content);
+}
+
 export async function writeMemory(
   env: WeaveEnv,
   input: WriteInput,
   actor: Actor,
+  finishPending?: (id: string) => WriteOutcome | undefined,
 ): Promise<WriteOutcome> {
   try {
-    return await env.withWrite(() => writeMemorySync(env, input, actor));
+    return await env.withWrite(() => {
+      const out = writeMemorySync(env, input, actor);
+      return out.ok && out.verdict === "pending" && out.id ? finishPending?.(out.id) ?? out : out;
+    });
   } catch (e) {
     return { ok: false, code: "E_DB", message: "memory write failed: " + String(e) };
   }
 }
 
-function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteOutcome {
+export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteOutcome {
   // Preserve the source wording; identity aliases are normalized only in retrieval metadata, not in stored content.
   const personaCfg = getPersona(env).config;
   const content = (input.content ?? "").trim();
@@ -243,20 +291,46 @@ function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteO
 
   const hash = contentHash(content);
 
-  // ② 精确去重
-  const dup = findActiveByHash(env, hash);
-  if (dup) {
-    const o: WriteOutcome = { ok: true, deduped: true, id: dup.id, verdict: "accepted" };
-    audit(o, { reason: "dedupe", target: dup.id });
+  const semKey = input.semanticKey?.trim() || null;
+  input = { ...input, project: input.project?.trim() || null, section: input.section?.trim() || null, semanticKey: semKey };
+  const sameScope = (e: MemoryEntry) => (e.project?.trim() || null) === input.project &&
+    (e.section?.trim() || null) === input.section && (e.semanticKey?.trim() || null) === semKey;
+  const contenders = semKey ? findConflictingSemanticKey(env, semKey, input) : [];
+  const strictMode = personaCfg.strict === true;
+  const human = actor === "human";
+  const dangerousLevel = input.level === "rules" || input.level === "soul";
+  const deleteNature = DELETE_NATURE.test(content);
+  const confirmCats = new Set(input.requireConfirmFor ?? ["rules", "soul", "delete"]);
+  const protectedWrite = strictMode || dangerousLevel || deleteNature || confirmCats.has(input.level) || input.autoAccept === false;
+
+  // ② 有效期不是唯一键，不能把期限变化误报成重复或恢复过期记录。
+  const occupied = findScopedByHash(env, hash, input);
+  if (occupied && !sameValidity(occupied, input)) {
+    const o: WriteOutcome = { ok: false, code: "E_VALID", verdict: "rejected", message: "validity differs or is not current" };
+    audit(o, { reason: "validity-mismatch", target: occupied.id });
     return o;
   }
-
-  // 同层 archived/stale 行也占着 hash 唯一索引（ux_<table>_hash 不分状态），
-  // 直接 INSERT 必撞约束。重写归档内容 = 恢复旧行，按去重命中返回。
-  const occupied = env.db
-    .prepare("SELECT id, status FROM " + LAYER_TABLES[input.level] + " WHERE hash = ? AND status != 'active'")
-    .get(hash) as { id: string; status: string } | undefined;
-  if (occupied) {
+  if (occupied?.status === "active") {
+    const o: WriteOutcome = { ok: true, deduped: true, id: occupied.id, verdict: "accepted" };
+    audit(o, { reason: "dedupe", target: occupied.id });
+    return o;
+  }
+  if (contenders.length && (SPECULATION.test(content) || UNCERTAIN_UPDATE.test(content))) {
+    const o: WriteOutcome = { ok: false, code: "E_VALID", verdict: "rejected", message: "uncertain semantic update" };
+    audit(o, { reason: "uncertain-update" });
+    return o;
+  }
+  const item = !protectedWrite && !input.isSensitive ? preferenceItem(input) : undefined;
+  const compatible = item && contenders.every(e => preferenceItem(e) && sameValidity(e, input));
+  if (compatible) {
+    const existing = contenders.find(e => preferenceItem(e) === item);
+    if (existing) {
+      const result: WriteOutcome = { ok: true, id: existing.id, verdict: "accepted", deduped: true };
+      audit(result, { reason: "preference-duplicate", target: existing.id });
+      return result;
+    }
+  }
+  if (occupied && (!contenders.length || compatible) && !protectedWrite) {
     restoreMemory(env, occupied.id, actor);
     appendUndo(env, { actor, action: "memory.update", target: occupied.id, payload: { before: { status: occupied.status } } });
     const o: WriteOutcome = { ok: true, deduped: true, id: occupied.id, verdict: "accepted" };
@@ -268,8 +342,11 @@ function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteO
   const vec = tfOf(content);
   const cont = input.containment ?? DEFAULT_CONTAINMENT;
   const mySet = bigramSet(content);
-  for (const e of listRecentByLevel(env, input.level, 100)) {
-    if (e.status === "archived") continue;
+  // 有键时只走同范围键匹配；无键时，否定、数字等变化也不能当作复述。
+  const markers = (s: string) => (s.match(/不|没|无|禁止|禁用|关闭|取消|反对|讨厌|失败|改为|改成|更正|纠正|\d+(?:\.\d+)*|\b(?:not|never|no|off|disabled)\b/gi) ?? []).join("|");
+  const newMarkers = markers(content);
+  for (const e of semKey || protectedWrite ? [] : listRecentByLevel(env, input.level, 100)) {
+    if (e.status !== "active" || !sameScope(e) || !sameValidity(e, input) || markers(e.content) !== newMarkers) continue;
     const sim = cosine(vec, cachedTf(e));
     let reason = "cosine=" + sim.toFixed(3);
     let near = sim > MERGE_THRESHOLD;
@@ -372,12 +449,37 @@ function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteO
     }
   }
 
-  const semKey = input.semanticKey ?? null;
+  const keywords = normalizeAliases(
+    input.keywords && input.keywords.length > 0 ? input.keywords : extractKeywords(content),
+    mergeAliasGroups(personaAliasGroups(personaCfg), input.extraAliasGroups),
+  );
 
-  // ④ 语义键冲突 → 冻结双条，永不静默覆写
-  if (semKey) {
-    const contenders = findConflictingSemanticKey(env, semKey);
-    if (contenders.length > 0) {
+  // ④ 仅单一、未冻结的低风险目标可原位更新。与 undo 同事务，复用 DAO 同步索引。
+  if (semKey && contenders.length && !compatible) {
+    const old = contenders[0];
+    const frozen = listConflicts(env, "open").some(c => c.contenders.some(item => item.id === old.id));
+    const ordinary = !input.isSensitive && (human || actor === "agent") && old.tier !== "core" && input.tier !== "core" &&
+      !(old as MemoryEntry & { is_sensitive?: number }).is_sensitive && !DELETE_NATURE.test(old.content);
+    if (ordinary && !protectedWrite && !occupied && contenders.length === 1 && !frozen &&
+        sameValidity(old, input) && singleValueCorrection(old, content)) {
+      const { content: former, keywords: oldKeywords, evidence, source, validFrom, validTo, importance, tier } = old;
+      const before = { content: former, keywords: oldKeywords, evidence, source, validFrom, validTo, importance, tier };
+      const after = {
+        content, keywords, evidence: input.evidence ?? [], source: input.source ?? actor,
+        validFrom: Date.now(), validTo: input.validTo === undefined ? validTo : input.validTo,
+        importance: input.importance ?? importance, tier: input.tier ?? tier,
+      };
+      const result = reviseMemory(env, old.id, after, actor, old.updatedAt);
+      if (!result.ok) return { ok: false, code: result.code };
+      appendUndo(env, { actor, action: "memory.update", target: old.id, payload: { before, after } });
+      const o: WriteOutcome = { ok: true, id: old.id, verdict: "accepted" };
+      audit(o, { reason: "semantic-update", target: old.id });
+      return o;
+    } else if (ordinary && !protectedWrite) {
+      const result: WriteOutcome = { ok: false, code: "E_VALID", verdict: "rejected", message: "ambiguous update; existing memory retained" };
+      audit(result, { reason: "ambiguous-update", target: old.id });
+      return result;
+    } else {
       const candId = newId();
       const conflictId = newId();
       insertCandidate(env, {
@@ -415,16 +517,7 @@ function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteO
     }
   }
 
-  const keywords = normalizeAliases(
-    input.keywords && input.keywords.length > 0 ? input.keywords : extractKeywords(content),
-    mergeAliasGroups(personaAliasGroups(personaCfg), input.extraAliasGroups),
-  );
-
   // ⑤ 风险分级
-  const strictMode = personaCfg.strict === true;
-  const human = actor === "human";
-  const dangerousLevel = input.level === "rules" || input.level === "soul";
-  const deleteNature = DELETE_NATURE.test(content);
   const speculation = (input.evidence ?? []).length === 0 && SPECULATION.test(content);
 
   if (speculation && !human) {
@@ -439,8 +532,8 @@ function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor): WriteO
   }
 
   // 附录 A governance.requireConfirmFor：缺省 rules/soul/delete 三类需二次确认
-  const confirmCats = new Set(input.requireConfirmFor ?? ["rules", "soul", "delete"]);
   const needConfirm =
+    !!occupied ||
     (strictMode && !human) ||
     confirmCats.has(input.level) ||
     (confirmCats.has("delete") && deleteNature);

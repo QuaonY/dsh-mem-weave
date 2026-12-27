@@ -8,6 +8,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。每节英文在前，「中文」行之后为中文。
 
+## [1.0.5] - 2026-12-27
+
+- Keep compatible preferences together and preserve scope and expiry across approvals and imports. Show changed fields when a later edit prevents undo.
+- Recall relevant facts on the first turn and after compression. Keep identity answers separate from general profiles.
+- Group all nine settings pages under five navigation tabs.
+- Back up your memory database before upgrading. The schema upgrades to v17. Local preference capture is enabled by default; set `write.autoMemory` to `false` to disable it.
+
+中文
+
+- 兼容的多项喜好可共存，审批和导入保留分区与有效期。后续编辑导致无法撤销时，显示冲突字段。
+- 首轮及上下文压缩后按问题召回记忆，身份问答与普通画像分开处理。
+- 设置页合并为五组导航，保留全部九个功能页面。
+- 升级前请备份记忆库。数据库结构将升级至 v17；本地偏好自动记忆默认开启，可设置 `write.autoMemory=false` 关闭。
+
 ## [1.0.4] - 2026-11-20
 
 Fixes known issues and improves the user experience.

@@ -3,15 +3,18 @@
  * 收梭管线（consolidate / maybeDream）、运行配置与状态、日志清理
  * 以及 的待整理队列（缺检索词 / 待归纳）与 S3 提示。
  */
-import type { Actor, ErrCode, MemoryEntry, PersonaRow } from "../../core/types";
+import type { ErrCode, MemoryEntry, PersonaRow } from "../../core/types";
 import type { Level } from "../../core/types";
 import { localYmd } from "../../core/promise";
 import { matchSensitive } from "../../core/sensitive";
-import type { WriteInput } from "../../store/govern";
-import { addAudit, appendUndo, getDistillGroup, insertCandidate as insertCandidateRow, listDistillGroups, setDistillStatus } from "../../store/dao";
+import { writeMemorySync } from "../../store/govern";
+import { applyTerms, type WriteHost } from "../write";
+import { DEFAULT_PRIVACY_CONFIG } from "../../privacy/types";
+import { addAudit, appendUndo, getDistillGroup, getMemory, getPersona, insertCandidate as insertCandidateRow, listDistillGroups, setDistillStatus } from "../../store/dao";
 import {
   DISTILL_CAND_REASON,
   coverage as distillCoverage,
+  consistentSummary,
   groupMembers,
   landDistill,
   termsBacklog,
@@ -46,11 +49,7 @@ export interface DreamHost {
 export interface DistillDeps {
   env: WeaveEnv;
   config: import("../service").WeaveConfig;
-  remember(
-    input: WriteInput,
-    actor: Actor,
-    meta?: { searchTerms?: unknown },
-  ): Promise<{ ok: boolean; code?: ErrCode; message?: string; id?: string; verdict?: string; warn?: string }>;
+  writeHost: WriteHost;
   termsSensitive(): { custom?: string[]; disabled?: string[] };
   scheduleMirror(): void;
 }
@@ -97,7 +96,7 @@ export function backlog(host: Pick<DreamHost, "env" | "config">): {
 
 /**
  * S2 weave_distill：提交归纳或跳过。
- * 敏感词直接拒；覆盖率 < coverage 转 L2 候选交主人审；否则照常过四级把关写 topic（section=distilled）
+ * 敏感词直接拒；低覆盖默认保留原文并跳过，显式严格策略才送审；其余照常过四级把关。
  * 成员建 merged 边并归档，写撤销台账。
  */
 export async function submitDistill(
@@ -111,27 +110,32 @@ export async function submitDistill(
   const g = getDistillGroup(env, a.groupId);
   if (!g) return { ok: false, code: "E_VALID", message: "group not found" };
   if (g.status !== "open") return { ok: false, code: "E_VALID", message: "group is " + g.status };
-  if (a.skip) {
-    await env.withWrite(() => {
-      setDistillStatus(env, g.id, "skipped");
-      addAudit(env, { actor, action: "distill.skip", target: g.id });
-    });
-    return { ok: true, verdict: "skipped" };
-  }
+  const key = DISTILL_CAND_REASON + ":" + g.id;
+  const available = () => getDistillGroup(env, g.id)?.status === "open" && !hasCandidate(env, key, "pending");
+  const invalid = { ok: false, code: "E_VALID" as const, message: "group changed or awaiting review" };
+  if (!available()) return invalid;
+  const skip = (coverage?: number) => env.withWrite(() => {
+    if (!available()) return invalid;
+    setDistillStatus(env, g.id, "skipped");
+    addAudit(env, { actor, action: "distill.skip", target: g.id, reason: coverage === undefined ? "manual" : "coverage " + coverage.toFixed(2) });
+    return { ok: true, verdict: "skipped", coverage };
+  });
+  if (a.skip) return skip();
   const summary = (a.summary ?? "").trim();
   if (summary.length === 0) return { ok: false, code: "E_VALID", message: "summary required (or skip: true)" };
   if ([...summary].length > cfg.maxChars) return { ok: false, code: "E_VALID", message: "summary exceeds " + cfg.maxChars + " chars" };
   const sens = deps.termsSensitive();
   if (matchSensitive(summary, sens.custom, sens.disabled)) return { ok: false, code: "E_SENSITIVE", message: "summary contains sensitive content" };
   const members = groupMembers(env, g);
-  if (members.length === 0) return { ok: false, code: "E_VALID", message: "group members no longer active" };
+  if (!members.length || (g.reason !== "consolidated" && members.length < cfg.groupMin)) return invalid;
   const cov = distillCoverage(summary, members);
   const project = members[0].project;
   const importance = Math.max(...members.map((m) => m.importance));
   const keywords = Array.isArray(a.keywords) ? a.keywords.map(String).slice(0, 10) : undefined;
-  if (cov < cfg.coverage) {
-    // 「不许编新事实」：零依赖启发式只挡明显的编造 → 交主人审，接受后再落地
-    const key = DISTILL_CAND_REASON + ":" + g.id;
+  const review = config.governance.requireConfirmFor.includes("topic") ||
+    (actor !== "human" && (config.strict || getPersona(env).config.strict || config.governance.autoAcceptLowRisk === false));
+  if (cov < cfg.coverage || !consistentSummary(summary, members)) {
+    if (!review) return skip(cov);
     const c = baseCandidate(
       {
         level: "topic",
@@ -145,13 +149,14 @@ export async function submitDistill(
       },
       Date.now(),
     );
-    await env.withWrite(() => {
+    return env.withWrite(() => {
+      if (!available() || !groupMembers(env, g).length) return invalid;
       insertCandidateRow(env, c);
       addAudit(env, { actor, action: "distill.review", target: g.id, after: c.id, reason: "coverage " + cov.toFixed(2) });
+      return { ok: true, verdict: "pending", candidateId: c.id, coverage: cov };
     });
-    return { ok: true, verdict: "pending", candidateId: c.id, coverage: cov };
   }
-  const r = await landSummary(deps, g.id, summary, keywords, a.searchTerms, project, importance, actor);
+  const r = await landSummary(deps, g.id, summary, keywords, a.searchTerms, project, importance, actor, review);
   return r.ok ? { ...r, coverage: cov } : r;
 }
 
@@ -165,27 +170,50 @@ async function landSummary(
   project: string | null,
   importance: number,
   actor: string,
+  review: boolean,
 ): Promise<{ ok: boolean; code?: ErrCode; message?: string; id?: string; verdict?: string; undoId?: string; warn?: string }> {
-  const { env } = deps;
-  const out = await deps.remember(
-    { level: "topic", project, section: "distilled", content: summary, keywords, importance },
-    actor === "human" ? "human" : "agent",
-    searchTerms !== undefined ? { searchTerms } : undefined,
-  );
-  if (!out.ok || !out.id) return { ok: false, code: out.code ?? "E_VALID", message: out.message ?? "distill write rejected" };
-  if (out.verdict !== "accepted" && out.verdict !== "merged") {
-    return { ok: true, id: out.id, verdict: out.verdict, ...(out.warn ? { warn: out.warn } : {}) };
+  const { env, config, writeHost: host } = deps;
+  const privacy = config.privacy ?? DEFAULT_PRIVACY_CONFIG;
+  const isSensitive = !!(privacy.enabled && privacy.detectPII && host.sensitivityDetector?.detect(summary, privacy).length);
+  if (isSensitive && privacy.strictMode) return { ok: false, code: "E_SENSITIVE", message: "sensitive summary" };
+  const sens = deps.termsSensitive();
+  const changed = new Error("group or summary changed; original members retained");
+  try {
+    const result = await env.withWrite(() => {
+      const g = getDistillGroup(env, groupId);
+      if (!g || g.status !== "open" || hasCandidate(env, DISTILL_CAND_REASON + ":" + groupId, "pending")) throw changed;
+      const members = groupMembers(env, g);
+      if (!members.length || members[0].project !== project || (g.reason !== "consolidated" && members.length < config.distill.groupMin) ||
+          distillCoverage(summary, members) < config.distill.coverage || !consistentSummary(summary, members)) throw changed;
+      const requiresReview = review || config.governance.requireConfirmFor.includes("topic") ||
+        (actor !== "human" && (config.strict || getPersona(env).config.strict || !config.governance.autoAcceptLowRisk));
+      const undoStart = (env.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS n FROM undo_log").get() as { n: number }).n;
+      const out = writeMemorySync(env, {
+        level: "topic", project, section: "distilled", content: summary, keywords, importance, isSensitive,
+        autoAccept: !requiresReview, requireConfirmFor: config.governance.requireConfirmFor,
+        extraSensitive: sens.custom, disabledSensitive: sens.disabled, extraAliasGroups: host.fileAliasGroups(),
+        containment: config.write?.containment, surprise: config.write?.surprise?.enabled,
+        sourceWeight: config.write?.sourceWeight?.enabled, autoLink: config.links?.autoLink,
+      }, actor === "human" ? "human" : "agent");
+      if (!out.ok || !out.id || out.verdict === "pending") return out;
+      const target = getMemory(env, out.id);
+      if (requiresReview || !target || target.status !== "active" || target.level !== "topic" || target.section !== "distilled" ||
+          target.project !== project || g.memberIds.includes(out.id) || target.content !== summary) throw changed;
+      const created = out.verdict === "accepted" && !out.deduped;
+      const warn = created && searchTerms !== undefined && config.searchTerms.enabled ? applyTerms(host, out.id, searchTerms, actor, false) : null;
+      if (isSensitive) host.markSensitiveOnWrite(out.id, "topic");
+      // 不能单独撤销摘要写入（否则成员仍归档）。只收拢本事务新建摘要的子操作。
+      if (created) env.db.prepare("DELETE FROM undo_log WHERE rowid > ? AND target = ? AND action IN ('memory.write','memory.terms')").run(undoStart, out.id);
+      const u: DistillUndo = { ...landDistill(env, out.id, g, members, actor, Date.now()), created };
+      addAudit(env, { actor, action: "distill.land", target: out.id, after: JSON.stringify({ group: groupId, members: u.memberIds }) });
+      const undoId = appendUndo(env, { actor, action: "distill.land", target: out.id, payload: u });
+      return { ...out, undoId, ...(warn ? { warn } : {}) };
+    });
+    if (result.ok) deps.scheduleMirror();
+    return result;
+  } catch (err) {
+    return { ok: false, code: err === changed ? "E_VALID" : "E_DB", message: String(err) };
   }
-  const summaryId = out.id;
-  const undoId = await env.withWrite(() => {
-    const g = getDistillGroup(env, groupId)!;
-    const members = groupMembers(env, g).filter((m) => m.id !== summaryId);
-    const u: DistillUndo = { ...landDistill(env, summaryId, g, members, actor, Date.now()), created: out.verdict === "accepted" };
-    addAudit(env, { actor, action: "distill.land", target: summaryId, after: JSON.stringify({ group: groupId, members: u.memberIds }) });
-    return appendUndo(env, { actor, action: "distill.land", target: summaryId, payload: u });
-  });
-  deps.scheduleMirror();
-  return { ok: true, id: summaryId, verdict: out.verdict, undoId, ...(out.warn ? { warn: out.warn } : {}) };
 }
 
 /** S3 的【待整理】提示：每会话每天最多一次，数量没变不再提示（无变化零注入，F1） */
@@ -207,13 +235,14 @@ export class CuratePrompter {
 
   /** S3 末尾的【待整理】一行；不该出现时返回空串 */
   line(
-    host: Pick<DreamHost, "config" | "timeZone">,
+    host: Pick<DreamHost, "config" | "timeZone" | "env">,
     sessionId: string,
     now: number = Date.now(),
   ): string {
     const cu = host.config.curate;
     if (!cu.enabled) return "";
     const n = this.snapshot;
+    if (n?.groups) n.groups = host.config.distill.enabled ? Math.min(n.groups, openGroups(host.env, host.config.distill.groupMin).length) : 0;
     if (!n || (n.terms === 0 && n.groups === 0)) return "";
     const key = n.terms + "/" + n.groups;
     const day = localYmd(now, host.timeZone());

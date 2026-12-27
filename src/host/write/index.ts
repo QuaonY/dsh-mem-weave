@@ -4,14 +4,17 @@
  * 设置页编辑（setTerms / annotate / setAnchor / settlePromise / setFlash）
  * 修订与归档、撤销台账执行。
  */
+import { preferenceRevision } from "../auto-memory";
+import { conflictStamp } from "../conflict-stamp";
 import { addAudit, appendUndo, archiveMemory, countFlashSince, decideCandidate, findActiveByHash, findConflictingSemanticKey, forgetMemory, getMemory, getUndo, insertMemory, listCandidates, listMemory, listUndo, markUndoDone, newId, reopenConflict, restoreMemory, reviseMemory, setAnchor as setAnchorRow, setCandidateVerdict, setFlash as setFlashRow, setPromise as setPromiseRow, setSearchTerms as setSearchTermsRow } from "../../store/dao";
+import { coalesceRevision, getCandidate, listConflicts } from "../../store/dao";
 import { LAYER_TABLES } from "../../store/schema";
-import { writeMemory, scanSensitiveContent, MAX_CONTENT, type WriteInput, type WriteOutcome } from "../../store/govern";
+import { preferenceItem, writeMemory, scanSensitiveContent, MAX_CONTENT, type WriteInput, type WriteOutcome } from "../../store/govern";
 import { sessionTag } from "../../store/link";
 import { recordViolation } from "../../store/review";
 import { bumpRelation as bumpRelationStore } from "../../store/relation";
 import { undoDreamC } from "../../store/dream-rounds";
-import { undoDistill, type DistillUndo } from "../../store/distill-queue";
+import { matchesGroup, undoDistill, type DistillUndo } from "../../store/distill-queue";
 import { PROMISE_DUE_REASON } from "../../core/promise";
 import { checkDue, isPending, looksFulfilled, promiseLabelOf, PROMISE_LABEL_MAX } from "../../core/promise";
 import { parseDue } from "../../core/localdate";
@@ -19,7 +22,7 @@ import { normalizeAnchor } from "../../core/calendar";import { normalizeTerms, t
 import { mergeAliasGroups, tokenize } from "../../core/tokenize";
 import { contentHash } from "../../core/hash";
 import { DEFAULT_PRIVACY_CONFIG } from "../../privacy/types";
-import type { SensitivityDetector } from "../../privacy/detector";
+import { SensitivityDetector } from "../../privacy/detector";
 import type { FileLogger } from "../logger";
 import type { WeaveEnv } from "../../store/db";
 import type {
@@ -31,6 +34,8 @@ import type {
   MemoryEntry,
   PersonaRow,
   PromiseState,
+  UndoDiff,
+  UndoResult,
 } from "../../core/types";
 
 export interface WriteHost {
@@ -110,6 +115,7 @@ export async function remember(
     host.env,
     {
       ...input,
+      isSensitive: isSensitive || input.isSensitive,
       autoAccept: input.autoAccept ?? g.autoAcceptLowRisk,
       requireConfirmFor: input.requireConfirmFor ?? g.requireConfirmFor,
       extraSensitive: input.extraSensitive ?? extraSensitive,
@@ -122,6 +128,27 @@ export async function remember(
       autoLink: input.autoLink ?? host.config.links?.autoLink,
     },
     actor,
+    // 候选、修订、撤销和裁决都在 writeMemory 的同一个同步事务内。
+    (candidateId) => {
+      const c = getCandidate(host.env, candidateId);
+      if (!c || c.verdict !== "pending") throw new Error("pending candidate missing");
+      const existing = coalesceRevision(host.env, c);
+      if (existing !== c.id) return { ok: true, id: existing, verdict: "pending", deduped: true };
+      if (isSensitive || input.isSensitive || (actor !== "agent" && actor !== "human") || host.config.strict ||
+          input.level === "rules" || input.level === "soul" || input.semanticKey || !g.autoAcceptLowRisk || input.autoAccept === false ||
+          g.requireConfirmFor.includes(input.level) || input.requireConfirmFor?.includes(input.level)) return;
+      if (!c.mergedInto || !c.patch || (c.reason !== "revise-need-human" && c.reason !== "merge-with-new-info")) return;
+      const e = getMemory(host.env, c.mergedInto);
+      if (!e || e.status !== "active" || e.level !== input.level || e.project !== (input.project ?? null) || e.section !== (input.section ?? null) ||
+          e.updatedAt > c.createdAt || e.semanticKey || e.tier === "core" || (e as MemoryEntry & { is_sensitive?: number }).is_sensitive ||
+          host.persona().config.strict || listConflicts(host.env, "open").some(x => x.contenders.some(t => t.id === e.id))) return;
+      if (!c.content.startsWith(e.content) || !/^[，,。；;、\n]/.test(c.content.slice(e.content.length)) ||
+          /删除|遗忘|作废|废止|不再|撤销|清空|不是|改为|取消|\b(?:not|never|delete|forget|instead)\b/i.test(c.content)) return;
+      const r = reviseInTransaction(host, e.id, { content: c.content, keywords: c.keywords }, actor, e.updatedAt);
+      if (!r.ok) throw new Error(r.message ?? r.code ?? "automatic revision failed");
+      if (!decideCandidate(host.env, c.id, "accepted", actor, e.id).ok) throw new Error("candidate decision failed");
+      return { ok: true, verdict: "accepted", id: e.id };
+    },
   );
   if (out.warn) host.warn?.(out.warn);
   if (meta?.sessionId && out.ok && out.id && out.verdict !== "pending") host.noteSessionWrite(meta.sessionId, out.id);
@@ -258,7 +285,10 @@ export function writePromise(host: WriteHost, e: MemoryEntry, p: { dueAt: number
     actor,
     action: "memory.promise",
     target: e.id,
-    payload: { before: { dueAt: e.dueAt ?? null, state: e.promiseState ?? "none", label: e.promiseLabel ?? null } },
+    payload: {
+      before: { dueAt: e.dueAt ?? null, state: e.promiseState ?? "none", label: e.promiseLabel ?? null },
+      after: { dueAt: p.dueAt, promiseState: p.state, promiseLabel: p.label },
+    },
   });
 }
 
@@ -290,7 +320,7 @@ export function applyTerms(host: WriteHost, id: string, raw: unknown, actor: str
   if (JSON.stringify(next) !== JSON.stringify(before ?? [])) {
     setSearchTermsRow(host.env, e.level, id, next);
     addAudit(host.env, { actor, action: "memory.terms", target: id, after: JSON.stringify(next) });
-    appendUndo(host.env, { actor, action: "memory.terms", target: id, payload: { before } });
+    appendUndo(host.env, { actor, action: "memory.terms", target: id, payload: { before, after: { searchTerms: next.length ? next : null } } });
   }
   return termsWarn(n.dropped);
 }
@@ -319,7 +349,7 @@ export function annotate(
   const sens = termsSensitive(host.config);
   const updated: string[] = [];
   const skipped: Array<{ id: string; reason: string }> = [];
-  const undoItems: Array<{ id: string; before: string[] | null }> = [];
+  const undoItems: Array<{ id: string; before: string[] | null; after: string[] }> = [];
   const warns: string[] = [];
   for (const it of list) {
     const o = it && typeof it === "object" ? (it as Record<string, unknown>) : {};
@@ -340,7 +370,9 @@ export function annotate(
       skipped.push({ id, reason: "no valid terms" });
       continue;
     }
-    undoItems.push({ id, before: e.searchTerms ?? null });
+    const earlier = undoItems.find(item => item.id === id);
+    if (earlier) earlier.after = n.terms;
+    else undoItems.push({ id, before: e.searchTerms ?? null, after: n.terms });
     setSearchTermsRow(host.env, e.level, id, n.terms);
     updated.push(id);
   }
@@ -365,7 +397,7 @@ export function setAnchor(host: WriteHost, id: string, anchor: unknown, actor: s
   }
   setAnchorRow(host.env, e.level, id, next);
   addAudit(host.env, { actor, action: next ? "memory.anchor" : "memory.unanchor", target: id, after: next ? JSON.stringify(next) : undefined });
-  appendUndo(host.env, { actor, action: "memory.anchor", target: id, payload: { before: e.calendarAnchor ?? null } });
+  appendUndo(host.env, { actor, action: "memory.anchor", target: id, payload: { before: e.calendarAnchor ?? null, after: { calendarAnchor: next } } });
   host.scheduleMirror();
   return { ok: true };
 }
@@ -437,7 +469,7 @@ export function setFlash(host: WriteHost, id: string, flash: boolean, actor: str
   if (!e) return { ok: false, code: "E_VALID", message: "memory not found" };
   setFlashRow(host.env, e.level, id, flash);
   addAudit(host.env, { actor, action: flash ? "memory.flash" : "memory.unflash", target: id });
-  appendUndo(host.env, { actor, action: "memory.flash", target: id, payload: { before: e.flash === true } });
+  appendUndo(host.env, { actor, action: "memory.flash", target: id, payload: { before: e.flash === true, after: { flash } } });
   host.scheduleMirror();
   return { ok: true };
 }
@@ -449,13 +481,26 @@ export async function revise(
   actor: string,
   expectedUpdatedAt?: number,
 ): Promise<{ ok: boolean; code?: ErrCode; message?: string }> {
+  const result = await host.env.withWrite(() => reviseInTransaction(host, id, patch, actor, expectedUpdatedAt));
+  if (result.ok) host.scheduleMirror();
+  return result;
+}
+
+const revisionFields = new Set(["project", "section", "content", "keywords", "importance", "status", "semanticKey", "confidence", "validFrom", "validTo", "evidence", "tier"]);
+
+/** 调用方持有写事务；校验和前值快照不能在排队前读取。 */
+export function reviseInTransaction(
+  host: WriteHost, id: string, patch: Partial<MemoryEntry>, actor: string, expectedUpdatedAt?: number,
+): { ok: boolean; code?: ErrCode; message?: string } {
   const current = getMemory(host.env, id);
   if (!current) return { ok: false, code: "E_VALID" as const, message: "memory not found" };
+  if (actor === "agent" && host.persona().config.strict === true) {
+    return { ok: false, code: "E_STRICT", message: "strict mode: all agent revisions require human review" };
+  }
   if (actor === "agent" && (current.level === "rules" || current.level === "soul")) {
     return { ok: false, code: "E_PERM" as const, message: "rules/soul revisions require human review" };
   }
-  const allowed = new Set(["project", "section", "content", "keywords", "importance", "status", "semanticKey", "confidence", "validFrom", "validTo", "evidence", "tier"]);
-  if (Object.keys(patch as Record<string, unknown>).some((key) => !allowed.has(key))) {
+  if (Object.keys(patch as Record<string, unknown>).some((key) => !revisionFields.has(key))) {
     return { ok: false, code: "E_VALID" as const, message: "revision contains unsupported fields" };
   }
   if (patch.content !== undefined) {
@@ -483,15 +528,11 @@ export async function revise(
       return { ok: false, code: "E_SPECULATION" as const, message: "pure speculation rejected" };
     }
 
-    // strict 模式检查
-    const strictMode = host.persona().config.strict === true;
-    if (strictMode && actor === "agent") {
-      return { ok: false, code: "E_STRICT" as const, message: "strict mode: all agent revisions require human review" };
+    const privacy = host.config.privacy;
+    if (privacy?.enabled && privacy.detectPII && privacy.strictMode && host.sensitivityDetector?.detect(content, privacy).length) {
+      return { ok: false, code: "E_SENSITIVE", message: "privacy strict mode" };
     }
 
-    // 去重检查
-    const duplicate = findActiveByHash(host.env, contentHash(content));
-    if (duplicate && duplicate.id !== id) return { ok: false, code: "E_DUP" as const, message: "content duplicates active memory " + duplicate.id };
   }
   if (patch.project !== undefined && patch.project !== null && typeof patch.project !== "string") {
     return { ok: false, code: "E_VALID" as const, message: "project must be a string or null" };
@@ -531,8 +572,22 @@ export async function revise(
   }
   if (patch.semanticKey !== undefined && patch.semanticKey !== null) {
     if (typeof patch.semanticKey !== "string") return { ok: false, code: "E_VALID" as const, message: "semanticKey must be a string or null" };
-    if (findConflictingSemanticKey(host.env, patch.semanticKey).some((entry) => entry.id !== id && entry.content !== (patch.content ?? current.content))) {
-      return { ok: false, code: "E_CONFLICT" as const, message: "semantic key conflicts with another memory" };
+  }
+  if (patch.content !== undefined || patch.project !== undefined || patch.section !== undefined || patch.semanticKey !== undefined) {
+    const scope = {
+      level: current.level,
+      project: patch.project === undefined ? current.project : patch.project,
+      section: patch.section === undefined ? current.section : patch.section,
+      semanticKey: patch.semanticKey === undefined ? current.semanticKey : patch.semanticKey,
+    };
+    const duplicate = findActiveByHash(host.env, contentHash(patch.content ?? current.content), scope);
+    if (duplicate && duplicate.id !== id) return { ok: false, code: "E_DUP", message: "content duplicates active memory " + duplicate.id };
+    const item = preferenceItem({ ...scope, content: patch.content ?? current.content });
+    if (scope.semanticKey && (patch.semanticKey !== undefined || patch.project !== undefined || patch.section !== undefined) &&
+        findConflictingSemanticKey(host.env, scope.semanticKey).some(entry => entry.id !== id && entry.level === current.level &&
+          (entry.project?.trim() || "") === (scope.project?.trim() || "") && (entry.section?.trim() || "") === (scope.section?.trim() || "") &&
+          !(item && preferenceItem(entry) && item !== preferenceItem(entry)))) {
+      return { ok: false, code: "E_CONFLICT", message: "semantic key conflicts with another memory" };
     }
   }
   if (patch.status !== undefined && actor !== "human") {
@@ -562,25 +617,18 @@ export async function revise(
     }
   }
   // 撤销台账记下这次真正改动的每个字段的原值（不只 content/keywords），撤销时整组还原
-  const UNDO_FIELDS = ["content", "keywords", "project", "section", "semanticKey", "tier", "importance", "status", "validTo"] as const;
   const beforeFields: Record<string, unknown> = {};
-  for (const k of UNDO_FIELDS) {
-    if (patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(current[k])) beforeFields[k] = current[k];
-  }
-
-  // revise 使用 withWrite 包装事务
-  const r = await host.env.withWrite(() => {
-    const result = reviseMemory(host.env, id, patch, actor, expectedUpdatedAt);
-    if (result.ok && Object.keys(beforeFields).length > 0) {
-      appendUndo(host.env, {
-        actor,
-        action: "memory.update",
-        target: id,
-        payload: { before: beforeFields },
-      });
+  const after: Record<string, unknown> = {};
+  for (const k of Object.keys(patch) as (keyof MemoryEntry)[]) {
+    if (patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(current[k])) {
+      beforeFields[k] = current[k];
+      after[k] = patch[k];
     }
-    return result;
-  });
+  }
+  const r = reviseMemory(host.env, id, patch, actor, expectedUpdatedAt);
+  if (r.ok && Object.keys(beforeFields).length > 0) {
+    appendUndo(host.env, { actor, action: "memory.update", target: id, payload: { before: beforeFields, after } });
+  }
 
   // 事件驱动：主人纠正正文 → 关系小步下调（单次 ±0.05、每日 ±0.15 封顶）；只改分层、项目等整理动作不算纠正
   if (r.ok && actor === "human" && "content" in beforeFields) {
@@ -590,30 +638,28 @@ export async function revise(
       // 状态更新失败不影响主流程
     }
   }
-  host.scheduleMirror();
   return r;
 }
 
+export function archiveInTransaction(host: WriteHost, id: string, actor: string): void {
+  const before = getMemory(host.env, id);
+  if (!before || before.status === "archived") return;
+  archiveMemory(host.env, id, actor);
+  appendUndo(host.env, { actor, action: "memory.archive", target: id, payload: { beforeStatus: before.status, after: { status: "archived" } } });
+}
+
 export async function archive(host: WriteHost, id: string, actor: string): Promise<void> {
-  // archive 使用 withWrite 包装事务
-  await host.env.withWrite(() => {
-    const before = getMemory(host.env, id);
-    archiveMemory(host.env, id, actor);
-    appendUndo(host.env, {
-      actor,
-      action: "memory.archive",
-      target: id,
-      payload: { beforeStatus: before?.status ?? "active" },
-    });
-  });
+  await host.env.withWrite(() => archiveInTransaction(host, id, actor));
   host.scheduleMirror();
 }
 
 export async function restore(host: WriteHost, id: string, actor: string): Promise<void> {
   // restore 使用 withWrite 包装事务
   await host.env.withWrite(() => {
+    const before = getMemory(host.env, id);
+    if (!before) return;
     restoreMemory(host.env, id, actor);
-    appendUndo(host.env, { actor, action: "memory.restore", target: id, payload: {} });
+    appendUndo(host.env, { actor, action: "memory.restore", target: id, payload: { beforeStatus: before.status, after: { status: "active" } } });
   });
   host.scheduleMirror();
 }
@@ -635,12 +681,47 @@ export function undoList(host: WriteHost, hours?: number): ReturnType<typeof lis
   return listUndo(host.env, Date.now() - win * 3600000);
 }
 
+/** 只解释单条逆操作真正要恢复的字段，不把台账、证据或复合快照发给客户端。 */
+function undoDiff(host: WriteHost, action: string, payload: Record<string, unknown>, current: MemoryEntry, changed: [string, unknown][]): UndoDiff[] {
+  const before = payload.before;
+  const prior = (before && typeof before === "object" ? before : {}) as Record<string, unknown>;
+  let restore: Record<string, unknown>;
+  switch (action) {
+    case "memory.update": case "dream.status":
+      restore = Object.fromEntries(Object.entries(prior).filter(([key]) => revisionFields.has(key)));
+      break;
+    case "memory.archive": case "memory.restore": restore = { status: payload.beforeStatus }; break;
+    case "memory.promise": restore = { dueAt: prior.dueAt, promiseState: prior.state, promiseLabel: prior.label }; break;
+    case "memory.flash": restore = { flash: before }; break;
+    case "memory.anchor": restore = { calendarAnchor: before }; break;
+    case "memory.terms": restore = { searchTerms: before }; break;
+    default: return [];
+  }
+  const detector = host.sensitivityDetector ?? new SensitivityDetector();
+  const { custom } = termsSensitive(host.config);
+  function preview(field: string, value: unknown): string | null {
+    if (field === "evidence") return null;
+    const json = JSON.stringify(value ?? null);
+    const text = typeof value === "string" ? value : json;
+    if (scanSensitiveContent(text, custom) || detector.hasSensitiveInfo(text, DEFAULT_PRIVACY_CONFIG) ||
+        /(?:token|secret|password|bearer|密码|令牌)[\s:=：]+\S/i.test(text)) return null;
+    return json.length > 320 ? json.slice(0, 320) + "…" : json;
+  }
+  const differences: UndoDiff[] = [];
+  for (const [field, expected] of changed) {
+    if (!Object.hasOwn(restore, field) || restore[field] === undefined) continue;
+    differences.push({ field, current: preview(field, current[field as keyof MemoryEntry]),
+      expected: preview(field, expected), restore: preview(field, restore[field]) });
+  }
+  return differences;
+}
+
 /** 执行一条撤销（只回滚台账里的逆操作；同一条只生效一次） */
 export async function undo(
   host: WriteHost,
   id: string,
   actor: string = "human",
-): Promise<{ ok: boolean; code?: ErrCode; message?: string; action?: string }> {
+): Promise<UndoResult> {
   const result = await host.env.withWrite(() => {
     const row = getUndo(host.env, id);
     if (!row) return { ok: false as const, code: "E_VALID" as const, message: "undo record not found" };
@@ -657,7 +738,28 @@ export async function undo(
     try {
       payload = JSON.parse(row.payload) as Record<string, unknown>;
     } catch {
-      payload = {};
+      return { ok: false, code: "E_VALID" as const, message: "invalid undo payload" };
+    }
+    const stale = { ok: false, code: "E_CAS" as const, message: "memory changed since this action" };
+    // 字段级后像允许逐步回退，并保留不相关编辑；毫秒时间戳不足以区分同一刻的写入。
+    let preferenceStamp: string | undefined;
+    if (row.action.startsWith("memory.") || row.action === "dream.status") {
+      const current = getMemory(host.env, row.target);
+      if (current?.source === "auto-preference" && row.actor === "agent" &&
+          (row.action === "memory.update" || row.action === "memory.archive")) {
+        preferenceStamp = preferenceRevision(current);
+      }
+      if (row.action === "memory.forget" ? !!current : !current) return stale;
+      if (current && payload.after && typeof payload.after === "object") {
+        const changed = Object.entries(payload.after).filter(([key, value]) =>
+          JSON.stringify(current[key as keyof MemoryEntry] ?? null) !== JSON.stringify(value));
+        if (changed.length) return { ...stale, differences: undoDiff(host, row.action, payload, current, changed) };
+      } else if (current && (row.action === "memory.write" || row.action === "memory.update" || row.action === "dream.status")) {
+        // 旧台账没有后像。用插入顺序识别同毫秒内较新的未撤销操作。
+        if (current.updatedAt > row.ts || host.env.db.prepare(
+          "SELECT 1 FROM undo_log WHERE target = ? AND undone = 0 AND rowid > (SELECT rowid FROM undo_log WHERE id = ?) LIMIT 1",
+        ).get(row.target, id)) return stale;
+      }
     }
     switch (row.action) {
       case "memory.write":
@@ -666,7 +768,7 @@ export async function undo(
       case "dream.links":
       case "dream.co-recall":
       case "dream.boost":
-        undoDreamC(host.env, row.action, payload);
+        if (!undoDreamC(host.env, row.action, payload)) return stale;
         break;
       case "memory.flash": {
         const e = getMemory(host.env, row.target);
@@ -687,8 +789,12 @@ export async function undo(
       case "memory.terms": {
         // 单条或整批（weave_annotate）检索词回到原值
         const list = Array.isArray(payload.items)
-          ? (payload.items as Array<{ id: string; before: string[] | null }>)
+          ? (payload.items as Array<{ id: string; before: string[] | null; after?: string[] }>)
           : [{ id: row.target, before: (payload.before as string[] | null | undefined) ?? null }];
+        for (const it of list) {
+          const e = getMemory(host.env, it.id);
+          if (!e || (it.after && JSON.stringify(e.searchTerms) !== JSON.stringify(it.after))) return stale;
+        }
         for (const it of list) {
           const e = getMemory(host.env, it.id);
           if (e) setSearchTermsRow(host.env, e.level, e.id, it.before ?? null);
@@ -697,7 +803,7 @@ export async function undo(
       }
       case "distill.land":
         // 成员恢复 active、删新条目和边、组回到 open
-        undoDistill(host.env, payload as unknown as DistillUndo, actor);
+        if (payload.summaryId !== row.target || !undoDistill(host.env, payload as unknown as DistillUndo, actor)) return stale;
         break;
       case "memory.update":
       case "dream.status": {
@@ -715,6 +821,7 @@ export async function undo(
       case "conflict.resolve": {
         // 败者回到原状态、裁决时落成的新记忆撤掉、冻结候选回到 frozen、冲突回到 open
         const p = payload as { conflictId?: string; archived?: Array<{ id: string; before: EntryStatus }>; candidates?: string[]; created?: string | null };
+        if (!payload.stamp || payload.stamp !== conflictStamp(host.env, row.target, p.created)) return stale;
         for (const a of p.archived ?? []) {
           if (a.before === "active") restoreMemory(host.env, a.id, actor);
           else reviseMemory(host.env, a.id, { status: a.before }, actor);
@@ -733,11 +840,14 @@ export async function undo(
         break;
       }
       case "memory.restore":
-        archiveMemory(host.env, row.target, actor);
+        if (payload.beforeStatus === "stale") reviseMemory(host.env, row.target, { status: "stale" }, actor);
+        else if (payload.beforeStatus !== "active") archiveMemory(host.env, row.target, actor);
         break;
       case "dream.merge": {
         // 逆冷合并：撤摘要 + 还原被归档的成员
-        archiveMemory(host.env, String(payload.summaryId ?? row.target), actor);
+        if (!matchesGroup(host.env, row.target, payload as unknown as DistillUndo)) return stale;
+        archiveMemory(host.env, row.target, actor);
+        host.env.db.prepare("DELETE FROM links WHERE src = ? AND kind = 'merged'").run(row.target);
         for (const mid of (payload.memberIds as string[] | undefined) ?? []) {
           restoreMemory(host.env, mid, actor);
         }
@@ -778,6 +888,13 @@ export async function undo(
           code: "E_UNAVAILABLE" as const,
           message: "unknown undo action: " + row.action,
         };
+    }
+    if (preferenceStamp && host.env.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preference_receipts'").get()) {
+      const restored = getMemory(host.env, row.target);
+      if (restored?.source === "auto-preference") {
+        host.env.db.prepare("UPDATE preference_receipts SET stamp=? WHERE event=? AND stamp=?")
+          .run(preferenceRevision(restored), "target:" + row.target, preferenceStamp);
+      }
     }
     markUndoDone(host.env, id, Date.now());
     addAudit(host.env, {

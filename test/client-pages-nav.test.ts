@@ -56,6 +56,35 @@ afterEach(() => {
 });
 
 describe("设置页导航", () => {
+  it("五组覆盖原九页，直接跳转同步选中两级导航", async () => {
+    mockRpc();
+    const root = mount();
+    for (const [group, keys] of Object.entries({ 总览: ["overview"], 人格: ["persona", "profile"], 记忆: ["memory", "candidates"], 治理: ["govern", "inject"], 设置: ["data", "advanced"] })) {
+      for (const key of keys) {
+        await navigate(key);
+        expect(root.querySelectorAll(".mw-primary .mw-tab")).toHaveLength(5);
+        expect(root.querySelector(".mw-primary .mw-active")?.textContent).toBe(group);
+        expect(root.querySelectorAll(".mw-secondary .mw-tab")).toHaveLength(keys.length === 1 ? 0 : 2);
+        expect(root.querySelector(`#mw-tab-${key}`)?.getAttribute("aria-selected")).toBe("true");
+        expect(root.querySelector("#mw-panel")?.getAttribute("aria-labelledby")).toBe(`mw-tab-${key}`);
+      }
+    }
+  });
+
+  it("点击一级和二级按钮能打开所有设置页面", async () => {
+    mockRpc();
+    const root = mount();
+    await navigate("overview");
+    for (const [first, second] of [["persona", "profile"], ["memory", "candidates"], ["govern", "inject"], ["data", "advanced"]]) {
+      for (const id of [`mw-group-${first}`, `mw-tab-${second}`, `mw-tab-${first}`]) {
+        root.querySelector<HTMLButtonElement>(`#${id}`)!.click();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(root.querySelector(`#${id}`)?.getAttribute("aria-selected")).toBe("true");
+        expect(root.querySelector("#mw-panel")?.getAttribute("aria-labelledby")).toBe(`mw-tab-${state.tab}`);
+      }
+    }
+  });
+
   it("点别的 tab 真的切过去（面板与选中态一起变）", async () => {
     mockRpc();
     const root = mount();

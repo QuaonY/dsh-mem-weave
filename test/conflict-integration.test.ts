@@ -76,15 +76,16 @@ describe("Conflict Integration", () => {
     });
 
     it("应该检测观点冲突（情绪价反转）", async () => {
+      service.config.emotion.enabled = true;
       const mem1 = await service.remember({
         content: "这个界面设计很好",
         level: "fact",
-      }, "human");
+      }, "human", { valence: 0.8 });
 
       const mem2 = await service.remember({
         content: "这个界面设计不好",
         level: "lesson",
-      }, "human");
+      }, "human", { valence: -0.8 });
 
       const result = await service.detectConflicts();
 

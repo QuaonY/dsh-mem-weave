@@ -5,7 +5,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureSchema } from "../src/store/migrate";
 
 import { openService } from "../src/host/index";
 import type { WeaveService } from "../src/host/service";
@@ -28,15 +29,134 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+describe("候选绝对有效期", () => {
+  const base = { level: "user", semanticKey: "user.editor.default", content: "默认编辑器 Zed" } as const;
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("v16 的待审记录补列后仍可审批", async () => {
+    const c = await service.remember({ ...base, autoAccept: false }, "agent");
+    env.db.exec("ALTER TABLE candidates DROP COLUMN valid_to; UPDATE schema_version SET version=16");
+    ensureSchema(env);
+    expect(service.listCandidates("pending")[0].validTo).toBeNull();
+    expect((await service.decideCandidate(c.id!, "accepted", "human")).ok).toBe(true);
+    expect(service.listMemory({ level: "user" })[0].validTo).toBeNull();
+  });
+
+  for (const mode of ["审批", "裁决"]) {
+    it.each(["有效", "到期", "同正文不同期限"])(`${mode}：%s`, async scenario => {
+      const validTo = Date.now() + 60000;
+      const other = scenario === "同正文不同期限"
+        ? await service.remember({ ...base, autoAccept: false }, "agent") : null;
+      const old = mode === "裁决" ? await service.remember({ ...base, content: "默认编辑器 Vim" }, "human") : null;
+      const out = await service.remember({ ...base, validTo, autoAccept: false, requireConfirmFor: ["user"] }, "agent");
+      const verdict = old ? "frozen" : "pending";
+      const cand = service.listCandidates(verdict).find(c => c.id !== other?.id)!;
+      expect(cand.validTo).toBe(validTo);
+      if (other) expect((await service.decideCandidate(other.id!, "accepted", "human")).ok).toBe(true);
+      vi.spyOn(Date, "now").mockReturnValue(scenario === "到期" ? validTo : validTo - 1000);
+      const result = old ? service.resolveConflict(out.conflictId!, cand.id, "human")
+        : await service.decideCandidate(cand.id, "accepted", "human");
+      const saved = service.listMemory({ level: "user", status: "active" }).filter(e => e.content === base.content);
+      if (scenario === "有效") {
+        expect(result.ok).toBe(true);
+        expect(saved.map(e => e.validTo)).toEqual([validTo]);
+      } else {
+        expect(result).toMatchObject({ ok: false, code: "E_VALID" });
+        expect(saved.map(e => e.validTo)).toEqual(other ? [null] : []);
+        expect(service.listCandidates(verdict).map(c => c.id)).toContain(cand.id);
+        if (old) {
+          expect(service.getMemory(old.id!)?.status).toBe("active");
+          expect(service.listConflicts("open")).toHaveLength(1);
+        }
+      }
+    });
+  }
+});
+
 describe("conflict：互斥结论两条都不注入", () => {
-  it("冲突 open 期间两边都不注入，裁决后胜者恢复", async () => {
+  it("同键兼容喜好在下一会话共存，撤销只移除新增的喜好", async () => {
+    const save = (content: string) => service.remember({ level: "user", semanticKey: "user.likes", content }, "agent");
+    const coffee = await save("用户喜欢咖啡");
+    const tea = await save("用户还喜欢茶");
+    expect(tea.verdict).toBe("accepted");
+    expect((await save("用户也喜欢茶")).id).toBe(tea.id);
+    const snapshot = (sessionId: string) => service.renderTurn({ sessionId, first: true, baseline: new Map() }).result.s2;
+    expect(snapshot("new")).toContain("用户喜欢咖啡");
+    expect(snapshot("new")).toContain("用户还喜欢茶");
+    expect((await save("用户可能喜欢果汁")).ok).toBe(false);
+    expect((await save("用户不喜欢咖啡")).ok).toBe(false);
+    expect(service.listConflicts("open")).toHaveLength(0);
+    expect(service.listCandidates("pending")).toHaveLength(0);
+    expect(service.recall("咖啡").map(h => h.id)).toContain(coffee.id);
+    expect((await service.revise(coffee.id!, { semanticKey: "user.likes", content: "用户喜欢黑咖啡" }, "human")).ok).toBe(true);
+    const undo = service.undoList().find(u => u.action === "memory.write" && u.target === tea.id)!;
+    expect((await service.undo(undo.id, "human")).ok).toBe(true);
+    expect(snapshot("next")).toContain("咖啡");
+    expect(snapshot("next")).not.toContain("喜欢茶");
+  });
+
+  it("普通同键变更原位生效，现有 undo 可恢复旧值及来源", async () => {
+    const base = { level: "project", semanticKey: "k.release", content: "发布只走本地脚本打包" } as const;
+    const a = await service.remember(base, "human");
+    const b = await service.remember({ ...base, content: "发布改走 CI 流水线" }, "agent");
+    expect(b).toMatchObject({ id: a.id, verdict: "accepted" });
+    expect(service.getMemory(a.id!)?.content).toBe("发布改走 CI 流水线");
+    expect(service.listConflicts("open")).toHaveLength(0);
+    const row = service.undoList().find(u => u.action === "memory.update" && u.target === a.id)!;
+    expect((await service.undo(row.id, "human")).ok).toBe(true);
+    expect(service.getMemory(a.id!)).toMatchObject({ content: base.content, source: "human", status: "active" });
+  });
+
+  it("修订允许另一项目的相同正文，但移动到已占用范围时拒绝", async () => {
+    const a = { level: "project", project: "alpha", content: "使用 npm", semanticKey: "project.package-manager" } as const;
+    const first = await service.remember(a, "human");
+    await service.remember({ ...a, project: "beta", content: "使用 pnpm" }, "human");
+    expect((await service.revise(first.id!, { content: "使用 pnpm", semanticKey: a.semanticKey }, "human")).ok).toBe(true);
+    expect((await service.revise(first.id!, { project: "beta" }, "human")).code).toBe("E_DUP");
+  });
+
+  it("同项目同正文的待审候选按分区独立落库", async () => {
+    const base = { level: "project", project: "alpha", content: "发布使用本地脚本打包", autoAccept: false } as const;
+    const sections = ["client", "server"];
+    for (const section of sections) {
+      expect((await service.remember({ ...base, section }, "agent")).verdict).toBe("pending");
+    }
+    const pending = service.listCandidates("pending");
+    expect(pending).toHaveLength(2);
+    for (const c of pending) expect((await service.decideCandidate(c.id, "accepted", "human")).ok).toBe(true);
+    const saved = service.listMemory({ level: "project", status: "active" }).filter(e => e.project === base.project && e.content === base.content);
+    expect(saved.map(e => e.section).sort()).toEqual(sections);
+    expect(pending.map(c => c.section).sort()).toEqual(sections);
+  });
+
+  it("裁决写入失败回滚，撤销不得覆盖后续修订", async () => {
+    const base = { level: "user", section: "desktop", semanticKey: "user.editor.default", content: "默认编辑器 Vim" } as const;
+    const original = await service.remember(base, "human");
+    const frozen = await service.remember({ ...base, content: "默认编辑器 Zed", requireConfirmFor: ["user"] }, "agent");
+    const id = frozen.conflictId!;
+    const winner = service.listConflicts("open")[0].contenders.find(t => t.id !== original.id)!.id;
+    env.db.exec("CREATE TRIGGER fail_resolution BEFORE INSERT ON undo_log BEGIN SELECT RAISE(ABORT, 'stop'); END");
+    expect(service.resolveConflict(id, winner, "human").ok).toBe(false);
+    expect(service.getMemory(original.id!)?.status).toBe("active");
+    env.db.exec("DROP TRIGGER fail_resolution");
+    const result = service.resolveConflict(id, winner, "human");
+    expect(result.ok).toBe(true);
+    expect(service.getMemory(result.memoryId!)?.section).toBe(base.section);
+    await service.revise(result.memoryId!, { content: "后续手工修订" }, "human");
+    const row = service.undoList().find(u => u.action === "conflict.resolve")!;
+    expect((await service.undo(row.id, "human")).code).toBe("E_CAS");
+    expect(service.getMemory(result.memoryId!)?.status).toBe("active");
+    expect(service.getMemory(original.id!)?.status).toBe("archived");
+  });
+
+  it("需确认的冲突 open 期间两边都不注入，裁决后胜者恢复", async () => {
     const a = await service.remember(
       { level: "project", content: "构建发布只走本地脚本打包，不上 CI", semanticKey: "k.release" },
       "human",
     );
     expect(a.ok).toBe(true);
     const b = await service.remember(
-      { level: "project", content: "夜间整理任务全部停用，不做任何自动维护", semanticKey: "k.release" },
+      { level: "project", content: "夜间整理任务全部停用，不做任何自动维护", semanticKey: "k.release", requireConfirmFor: ["project"] },
       "human",
     );
     expect(b.ok).toBe(false);

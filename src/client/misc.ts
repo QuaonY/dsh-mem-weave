@@ -5,6 +5,7 @@
  * 治理与审计（撤销列表）/ 数据与导入导出（导入 UI）/ 高级
  */
 
+import type { UndoResult } from "../core/types";
 import { langOf, t } from "../i18n";
 import {
   badge,
@@ -595,6 +596,46 @@ export function pageInject(): HTMLElement {
 
 // ---------- 治理与审计（撤销列表 + 审计 + 自检） ----------
 
+function undoConflict(out: Pick<UndoResult, "differences">): string {
+  const lang = state.lang;
+  const names: Record<string, string> = lang === "zh" ? {
+    content: "正文", keywords: "关键词", importance: "重要度", status: "状态", project: "项目", section: "分类",
+    semanticKey: "语义索引键", confidence: "置信度", validFrom: "生效时间", validTo: "失效时间", evidence: "证据链",
+    tier: "记忆分层", dueAt: "到期时间", promiseState: "承诺状态", promiseLabel: "承诺标签", flash: "闪记",
+    calendarAnchor: "日历锚点", searchTerms: "检索词",
+  } : {};
+  const hidden = t("govern.hidden", lang);
+  const rows = Array.isArray(out.differences) ? out.differences.map(obj) : [];
+  const blocks = rows.filter(d => typeof d.field === "string" && d.field &&
+    [d.current, d.expected, d.restore].every(v => v === null || typeof v === "string"))
+    .map(d => [names[String(d.field)] ?? d.field, `${t("govern.current", lang)}: ${d.current ?? hidden}`,
+      `${t("govern.expected", lang)}: ${d.expected ?? hidden}`,
+      `${t("govern.restore", lang)}: ${d.restore ?? hidden}`].join("\n"));
+  return t("govern.cas", lang) + "\n\n" + (blocks.join("\n\n") || t("govern.noDiff", lang));
+}
+
+async function runUndo(id: string, button: HTMLButtonElement, feedback: HTMLElement): Promise<void> {
+  if (state.readonly || button.disabled) return;
+  button.disabled = true;
+  feedback.hidden = true;
+  try {
+    const out = obj(await rpc("undo/run", { id })) as Partial<UndoResult>;
+    if (out.code === "E_CAS") feedback.textContent = undoConflict(out);
+    else if (out.ok === true) {
+      flash(t("govern.undone", state.lang));
+      await refresh();
+      return;
+    } else if (out.code === "E_VALID" || out.code === "E_PERM") {
+      feedback.textContent = out.message || t("common.actionFailed", state.lang);
+    } else feedback.textContent = t("govern.undoError", state.lang);
+  } catch {
+    feedback.textContent = t("govern.undoError", state.lang);
+  } finally {
+    button.disabled = state.readonly;
+  }
+  feedback.hidden = false;
+}
+
 export function pageGovern(): HTMLElement {
   const rows = (state.data.audit as Array<Record<string, unknown>>) ?? [];
   const undoItems = (state.data.undo as Array<Record<string, unknown>>) ?? [];
@@ -605,6 +646,8 @@ export function pageGovern(): HTMLElement {
   for (const u of undoItems.slice(0, 50)) {
     const id = String(u.id ?? "");
     const done = Boolean(u.undone);
+    const feedback = el("pre", { class: "mw-pre", role: "alert", tabindex: "0", style: "flex:1 1 100%;min-width:0" });
+    feedback.hidden = true;
     undoBox.appendChild(
       el("div", { class: "mw-row mw-item" }, [
         el("span", { class: "mw-small", text: fmtTime(u.ts) }),
@@ -616,12 +659,9 @@ export function pageGovern(): HTMLElement {
               type: "button",
               text: t("govern.undo", state.lang),
               disabled: state.readonly ? "disabled" : undefined,
-              onclick: () => {
-                void rpc("undo/run", { id }).then((out) => {
-                  if (report(out, t("govern.undo", state.lang) + " ok")) void refresh();
-                });
-              },
+              onclick: (event: Event) => void runUndo(id, event.currentTarget as HTMLButtonElement, feedback),
             }),
+        feedback,
       ]),
     );
   }

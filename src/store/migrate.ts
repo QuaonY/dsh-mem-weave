@@ -5,7 +5,7 @@
 
 import type { Level } from "../core/types";
 import type { WeaveEnv } from "./db";
-import { LAYER_COLUMNS, LAYER_TABLES, MEMORY_FTS_SQL, SCHEMA_SQL, SCHEMA_VERSION } from "./schema";
+import { LAYER_COLUMNS, LAYER_TABLES, MEMORY_FTS_SQL, SCHEMA_SQL, SCHEMA_VERSION, scopedHashIndex } from "./schema";
 import { rebuildMemoryFTS } from "./fts";
 import { ensureVectorTables } from "./vector";
 
@@ -144,8 +144,14 @@ export function ensureSchema(env: WeaveEnv): void {
     }
   }
 
-  // Candidate revisions gained a persisted patch in schema v2.
-  if (!columnNames(env, "candidates").has("patch")) {
+  const candidateColumns = columnNames(env, "candidates");
+  if (!candidateColumns.has("section")) {
+    env.db.exec("ALTER TABLE candidates ADD COLUMN section TEXT");
+  }
+  if (!candidateColumns.has("valid_to")) {
+    env.db.exec("ALTER TABLE candidates ADD COLUMN valid_to INTEGER");
+  }
+  if (!candidateColumns.has("patch")) {
     env.db.exec("ALTER TABLE candidates ADD COLUMN patch TEXT");
   }
 
@@ -155,8 +161,20 @@ export function ensureSchema(env: WeaveEnv): void {
   // memory_fts 加 terms 列（FTS5 虚拟表不能 ALTER），旧库需要重建回灌
   if (!env.readonly) upgradeMemoryFts(env);
 
+  // v16：先建立新约束再移除旧约束。失败时回滚全部层，不吞异常或标记升级成功。
+  const required = new Set(Object.values(LAYER_TABLES).map(scopedHashIndex));
+  env.db.exec("SAVEPOINT scoped_hash");
+  try {
+    for (const sql of required) env.db.exec(sql);
+    for (const table of Object.values(LAYER_TABLES)) env.db.exec(`DROP INDEX IF EXISTS ux_${table}_hash`);
+    env.db.exec("RELEASE scoped_hash");
+  } catch (err) {
+    env.db.exec("ROLLBACK TO scoped_hash; RELEASE scoped_hash");
+    throw err;
+  }
+
   for (const sql of SCHEMA_SQL) {
-    if (!isIndex(sql)) continue;
+    if (!isIndex(sql) || required.has(sql)) continue;
     try {
       env.db.exec(sql);
     } catch {

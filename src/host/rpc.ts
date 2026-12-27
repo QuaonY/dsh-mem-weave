@@ -1199,7 +1199,7 @@ export const RPC_METHODS: RpcMethod[] = [
     parameters: { type: "object", properties: { hours: { type: "number" } } },
     handler: (s, a) => ({
       ok: true,
-      items: s.undoList(typeof a.hours === "number" ? a.hours : undefined),
+      items: s.undoList(typeof a.hours === "number" ? a.hours : undefined).map(({ payload: _payload, ...metadata }) => metadata),
       windowHours: s.config.governance.undoWindowHours,
     }),
   },
@@ -1208,7 +1208,7 @@ export const RPC_METHODS: RpcMethod[] = [
     method: "run",
     humanOnly: true,
     parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-    handler: (s, a, actor) => s.undo(str(a.id), actor),
+    handler: (s, a, actor): ReturnType<WeaveService["undo"]> => s.undo(str(a.id), actor),
   },
   {
     ns: "reset",
@@ -1623,6 +1623,8 @@ export function buildRpcDescriptors(_service: WeaveService): RpcDescriptor[] {
 }
 
 /** 统一调用入口（UI / CLI / 测试共用）；humanOnly 方法校验 actor */
+export function invokeRpc(service: WeaveService, id: "undo/run" | "memweave.undo/run", args: Record<string, unknown>, actor?: string): ReturnType<WeaveService["undo"]>;
+export function invokeRpc(service: WeaveService, id: string, args: Record<string, unknown>, actor?: string): Promise<unknown>;
 export async function invokeRpc(
   service: WeaveService,
   id: string,

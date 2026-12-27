@@ -202,6 +202,22 @@ export type ErrCode =
   | 'E_SPECULATION'
   | 'E_STRICT';
 
+/** 仅传已脱敏的显示文本。null 表示隐藏，实际空值用 JSON 文本 "null"。 */
+export interface UndoDiff {
+  field: string;
+  current: string | null;
+  expected: string | null;
+  restore: string | null;
+}
+
+export type UndoResult = {
+  ok: boolean;
+  code?: ErrCode;
+  message?: string;
+  action?: string;
+  differences?: UndoDiff[];
+};
+
 export type ToolResult =
   | { ok: true; [k: string]: unknown }
   | { ok: false; code: ErrCode; message: string; hint?: string; [k: string]: unknown };

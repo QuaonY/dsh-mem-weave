@@ -10,7 +10,7 @@ describe("Conflict Detector", () => {
   const detector = new ConflictDetector();
 
   describe("Time Conflicts", () => {
-    it("应该检测到相同事件的不同时间", () => {
+    it("记录时间差不是事件冲突，明确时间矛盾与输入顺序无关", () => {
       const a: MemoryEntry = {
         id: "mem_1",
         level: "fact",
@@ -27,9 +27,27 @@ describe("Conflict Detector", () => {
         validFrom: new Date("2024-01-10").getTime(),
       } as unknown as MemoryEntry;
 
-      const conflict = detector.detectConflict(a, b, 0.5);
-      expect(conflict).not.toBeNull();
-      expect(conflict?.conflict_type).toBe("time");
+      expect(detector.detectConflict(a, b)).toBeNull();
+      b.content = "项目启动会议在周二举行";
+      expect(detector.detectConflict(a, b)?.conflict_type).toBe("time");
+      expect(detector.detectConflict(b, a)?.conflict_type).toBe("time");
+    });
+
+    it.each([
+      ["用户喜欢在开发环境开启自动备份", "用户喜欢在开发环境开启自动更新"],
+      ["用户不喜欢在开发环境开启自动备份", "用户不喜欢在开发环境开启自动更新"],
+      ["本地开发环境默认启用文件备份", "本地开发环境默认禁用日志备份"],
+      ["项目启动会议上午讨论预算", "项目启动会议下午讨论进度"],
+    ])("相似措辞不代表互斥：%s / %s", (left, right) => {
+      const a = { id: "a", content: left, valence: 0.8 } as MemoryEntry;
+      const b = { id: "b", content: right, valence: -0.8 } as MemoryEntry;
+      expect(detector.detectConflict(a, b)).toBeNull();
+    });
+
+    it.each([{ project: "beta" }, { semanticKey: "files" }, { section: "backup" }])("跨项目或属性不冲突 %j", change => {
+      const a = { id: "a", project: "alpha", semanticKey: "logs", content: "系统默认启用文件备份" } as MemoryEntry;
+      const b = { ...a, ...change, id: "b", content: "系统默认不启用文件备份" };
+      expect(detector.detectConflicts([a, b])).toEqual([]);
     });
 
     it("不应该将不同事件判定为时间冲突", () => {
@@ -137,7 +155,7 @@ describe("Conflict Detector", () => {
       expect(conflict?.conflict_type).toBe("opinion");
     });
 
-    it("应该检测到基于偏好词汇的观点变化", () => {
+    it("同向偏好词变化不应产生冲突", () => {
       const a: MemoryEntry = {
         id: "mem_1",
         level: "fact",
@@ -153,13 +171,7 @@ describe("Conflict Detector", () => {
       } as unknown as MemoryEntry;
 
       const conflict = detector.detectConflict(a, b, 0.5);
-      // 两个相似的观点陈述，系统会识别为观点变化（即使实际上是重复）
-      expect(conflict).not.toBeNull();
-      if (conflict) {
-        expect(conflict.conflict_type).toBe("opinion");
-        // 观点冲突建议标记为补充
-        expect(conflict.suggested_resolution).toBe("complement");
-      }
+      expect(conflict).toBeNull();
     });
   });
 

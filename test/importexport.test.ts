@@ -211,6 +211,60 @@ describe("导入：只认自家格式 + 报告", () => {
 });
 
 describe("导入执行：强制备份 + 可回滚", () => {
+  it("直接写入、增量和整包导入对同义偏好去重，不合并不同分区或不同对象", async () => {
+    const pref = (content: string, section = "drink") => ({ ...entry({ level: "user", project: "alpha", semanticKey: "user.likes", content }), section });
+    const first = await service.remember(pref("用户喜欢咖啡"), "agent");
+    expect(await service.remember(pref("用户也喜欢咖啡"), "agent")).toMatchObject({ id: first.id, deduped: true });
+    const payload = { spec: "memweave-export/1", memories: [pref("用户也喜欢咖啡"), pref("用户还喜欢茶"), pref("我喜欢茶"), pref("用户喜欢咖啡", "food")] };
+    expect(service.importScan(payload)).toMatchObject({ adds: 2, skips: 2, conflicts: 0 });
+    expect(await service.importRun(payload, "human")).toMatchObject({ added: 2, skipped: 2, conflicts: 0 });
+    expect(service.importScan(payload)).toMatchObject({ adds: 0, skips: 4, conflicts: 0 });
+    expect(service.listMemory({ level: "user" })).toHaveLength(3);
+    expect(service.getMemory(first.id!)?.content).toBe("用户喜欢咖啡");
+  });
+  it("同义偏好有效期不同，整包与增量导入均报告冲突且保留原期限", async () => {
+    const validTo = Date.now() + 3600000;
+    const first = { ...entry({ level: "user", semanticKey: "user.likes", content: "用户喜欢咖啡" }), validTo };
+    const second = entry({ level: "user", semanticKey: "user.likes", content: "用户也喜欢咖啡" });
+    const payload = { spec: "memweave-export/1", memories: [first, second] };
+    expect(service.importScan(payload)).toMatchObject({ adds: 1, conflicts: 1 });
+    expect(await service.importRun(payload, "human")).toMatchObject({ added: 1, conflicts: 1 });
+    expect(service.importScan(payload)).toMatchObject({ skips: 1, conflicts: 1 });
+    expect(service.getMemory(first.id)?.validTo).toBe(validTo);
+  });
+  it("直接写入、候选审批、导入均保留同一分区与绝对期限", async () => {
+    const validTo = Date.now() + 3600000;
+    const scope = { level: "fact" as const, project: "alpha", section: "frontend", validTo };
+    const sample = { ...scope, content: "限时构建通知" };
+    expect((await service.remember(sample, "agent")).verdict).toBe("accepted");
+    const side = openSide();
+    try {
+      const pending = await side.service.remember({ ...sample, autoAccept: false }, "agent");
+      expect(pending.verdict).toBe("pending");
+      expect((await side.service.decideCandidate(pending.id!, "accepted", "human")).ok).toBe(true);
+      const [approved] = side.service.listMemory({ level: "fact" });
+      expect(approved).toMatchObject(sample);
+      expect(service.importScan({ spec: "memweave-export/1", memories: [approved] })).toMatchObject({ skips: 1, adds: 0 });
+      const imported = { ...approved, project: "beta" };
+      expect(await service.importRun({ spec: "memweave-export/1", memories: [imported] }, "human")).toMatchObject({ added: 1 });
+      expect(service.listMemory({ level: "fact", project: "beta" })[0]).toMatchObject({ ...sample, project: "beta" });
+    } finally { closeSide(side); }
+  });
+  it("多值喜好支持整包和增量导入", async () => {
+    const memories = ["用户喜欢咖啡", "用户还喜欢茶"].map(content => entry({ level: "user", semanticKey: "user.likes", content }));
+    const payload = { spec: "memweave-export/1", memories };
+    expect(service.importScan(payload)).toMatchObject({ adds: 2, conflicts: 0 });
+    await service.importRun({ ...payload, memories: memories.slice(0, 1) }, "human");
+    expect(await service.importRun(payload, "human")).toMatchObject({ added: 1, skipped: 1 });
+    expect(service.snapshotItems().map(e => e.content).sort()).toEqual(memories.map(e => e.content).sort());
+  });
+  it("同一份包里相同正文和属性按项目独立去重，预览与执行一致", async () => {
+    const memories = ["alpha", "beta", "alpha"].map(project => entry({ content: "默认使用 pnpm", project, semanticKey: "project.package-manager" }));
+    const payload = { spec: "memweave-export/1", memories };
+    expect(service.importScan(payload)).toMatchObject({ adds: 2, skips: 1, conflicts: 0 });
+    expect(await service.importRun(payload, "human")).toMatchObject({ ok: true, added: 2, skipped: 1 });
+    expect(service.importScan(payload)).toMatchObject({ adds: 0, skips: 3, conflicts: 0 });
+  });
   it("roundtrip 导入 → 回滚后恢复原状", async () => {
     const a = openSide();
     insertMemory(a.env, entry({ id: "m1", content: "第一条记忆" }));

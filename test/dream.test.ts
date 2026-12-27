@@ -132,6 +132,24 @@ describe("轮②：冷记忆合并进 topic", () => {
     expect(getMemory(env, "pr")?.status).toBe("active");
   });
 
+  it("不重复折叠旧摘要，也不归档闪光灯和最近召回的原文", () => {
+    const updatedAt = Date.now() - 210 * DAY_MS;
+    insertMemory(env, { ...entry({ id: "index", level: "topic", content: "冷记忆合并（2 条）", updatedAt }), section: "consolidated" });
+    insertMemory(env, { ...entry({ id: "flash", content: "重要瞬间", updatedAt }), flash: true });
+    insertMemory(env, entry({ id: "used", content: "最近读过", updatedAt }));
+    env.db.prepare("INSERT INTO recall_log (memory_id, session_id, turn, ts) VALUES ('used','s',1,?)").run(Date.now());
+    expect(consolidateNow(env, cfg).merged).toBe(0);
+  });
+
+  it("归档途中失败时整组回滚，不留半条摘要和不可撤销的归档", () => {
+    const updatedAt = Date.now() - 210 * DAY_MS;
+    for (const id of ["a", "b"]) insertMemory(env, entry({ id, content: id, updatedAt }));
+    env.db.exec("CREATE TRIGGER fail_fold BEFORE UPDATE OF status ON fact WHEN NEW.id='b' BEGIN SELECT RAISE(ABORT,'fail fold'); END");
+    expect(consolidateNow(env, cfg).ran).toBe(false);
+    expect(listMemory(env, { level: "topic" })).toHaveLength(0);
+    expect(getMemory(env, "a")?.status).toBe("active");
+  });
+
   it("不足 2 条冷记忆不合并", () => {
     insertMemory(env, entry({ id: "c1", content: "唯一冷记忆", updatedAt: Date.now() - 200 * DAY_MS }));
     const r = runDream(env, cfg, "dream", { force: true });
@@ -274,6 +292,23 @@ describe("user 层不折叠，project 层按整个休眠项目折叠", () => {
     const folds = r.projectFolds ?? [];
     expect(folds.map((f) => f.project)).toEqual(["庚"]);
     expect(folds[0].memberIds.sort()).toEqual(["g1", "g2"]); // 主题索引是新的，本轮不进折叠
+  });
+
+  it.each(["UPDATE topic SET content='新版本'", "UPDATE project SET updated_at=updated_at+1 WHERE id='h2'",
+    "UPDATE links SET src='other' WHERE kind='merged' AND dst='h2'"])("冷合并撤销拒绝后续变化且不部分恢复：%s", async sql => {
+    const service = new WeaveService(env, defaultConfig(dir));
+    try {
+      service.config.dream.enabled = true;
+      for (const id of ["h1", "h2"]) insertMemory(env, entry({ id, content: "旧约定" + id, level: "project", project: "辛", updatedAt: old() }));
+      const fold = service.consolidate("dream").projectFolds![0];
+      const row = service.undoList().find(u => u.action === "dream.merge" && u.target === fold.topicId)!;
+      env.db.exec(sql);
+      expect(await service.undo(row.id, "human")).toMatchObject({ ok: false, code: "E_CAS" });
+      expect(getMemory(env, fold.topicId)?.status).toBe("active");
+      for (const id of fold.memberIds) expect(getMemory(env, id)?.status).toBe("archived");
+    } finally {
+      service.stopMirror(false);
+    }
   });
 
   it("休眠项目折叠可撤销：撤摘要、还原成员", async () => {

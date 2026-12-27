@@ -141,7 +141,125 @@ describe("S2 会话内归纳", () => {
     expect(listDistillGroups(env, "open").length).toBe(1);
   });
 
-  it("覆盖率不足 → 转 L2 候选；人接受后才落地，AI 不能裁决", async () => {
+  it.each([
+    ["数字", "张三明天负责生产环境部署验证工作，预算为 90 元"],
+    ["否定", "张三明天负责生产环境部署验证工作，预算为 80 元"],
+    ["时间", "张三今天不负责生产环境部署验证工作，预算为 80 元"],
+    ["主体", "李四明天不负责生产环境部署验证工作，预算为 80 元"],
+  ])("覆盖率阈值关闭也不能自动归档%s错配的摘要", async (_, summary) => {
+    const ids = seedGroup();
+    env.db.prepare("UPDATE fact SET content = ? WHERE id = 'g1'").run("张三明天不负责生产环境部署验证工作，预算为 80 元");
+    env.db.prepare("UPDATE fact SET content = ? WHERE id = 'g2'").run("李四今天负责测试环境部署验证工作，预算为 90 元");
+    service.config.distill.coverage = 0;
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    expect(await service.submitDistill({ groupId, summary }, "agent")).toMatchObject({ verdict: "skipped" });
+    for (const id of ids) expect(getMemory(env, id)?.status).toBe("active");
+  });
+
+  it.each([["张三负责生产环境部署验证工作", "李四负责生产环境部署验证工作"],
+    ["张三不负责生产环境部署验证工作", "张三负责生产环境部署验证工作"],
+    ["张三今天负责生产环境部署验证工作", "张三负责生产环境部署验证工作"]])("普通分句也不能换主体或去掉限定：%s", async (source, summary) => {
+    seedGroup();
+    env.db.prepare("UPDATE fact SET content = ? WHERE id='g1'").run(source);
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    expect(await service.submitDistill({ groupId, summary }, "agent")).toMatchObject({ verdict: "skipped" });
+  });
+
+  it("归档中途失败回滚摘要、边与台账，可并发重试且仅成功一次", async () => {
+    const ids = seedGroup();
+    service.consolidate("human");
+    const input = { groupId: service.backlog().groups[0].groupId, summary: getMemory(env, ids[0])!.content };
+    const before = service.undoList();
+    env.db.exec(`CREATE TEMP TRIGGER fail_archive BEFORE UPDATE OF status ON fact
+      WHEN NEW.id = 'g2' BEGIN SELECT RAISE(ABORT, 'archive failure'); END`);
+    expect(await service.submitDistill(input, "human")).toMatchObject({ ok: false, code: "E_DB" });
+    expect(env.db.prepare("SELECT id FROM topic").all()).toEqual([]);
+    expect(env.db.prepare("SELECT src FROM links WHERE kind='merged'").all()).toEqual([]);
+    expect(service.undoList()).toEqual(before);
+    for (const id of ids) expect(getMemory(env, id)?.status).toBe("active");
+    env.db.exec("DROP TRIGGER fail_archive");
+    const results = await Promise.all([service.submitDistill(input, "human"), service.submitDistill(input, "human")]);
+    expect(results.filter(r => r.ok)).toHaveLength(1);
+    expect(env.db.prepare("SELECT id FROM topic").all()).toHaveLength(1);
+    expect(service.undoList().filter(u => u.target === results.find(r => r.ok)?.id).map(u => u.action)).toEqual(["distill.land"]);
+  });
+
+  it.each(["UPDATE topic SET content='后续修改'", "UPDATE fact SET content='同毫秒编辑' WHERE id='g3'",
+    "DELETE FROM links WHERE kind='merged' AND dst='g3'", "DELETE FROM fact WHERE id='g3'",
+    "UPDATE links SET weight=0.25 WHERE kind='merged' AND dst='g3'"])("整组撤销先校验后写：%s", async sql => {
+    const ids = seedGroup();
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    const r = await service.submitDistill({ groupId, summary: getMemory(env, ids[0])!.content }, "human");
+    expect(r.undoId).toBeTruthy();
+    env.db.exec(sql);
+    expect(await service.undo(r.undoId!, "human")).toMatchObject({ ok: false, code: "E_CAS" });
+    expect(getMemory(env, ids[0])?.status).toBe("archived");
+    expect(getMemory(env, r.id!)?.status).toBe("active");
+    expect(listDistillGroups(env, "done")).toHaveLength(1);
+  });
+
+  it("完全去重命中已有摘要，撤销不能删除旧摘要或它原有的边", async () => {
+    const ids = seedGroup();
+    const summary = "忆织打包流程：先运行构建脚本生成 lib 目录，再执行 npm pack 生成 tgz，解压后覆盖桌面端 node_modules";
+    const prior = await service.remember({ level: "topic", section: "distilled", project: "memweave", content: summary }, "human");
+    insertLink(env, { src: prior.id!, dst: ids[0], kind: "merged", weight: 0.5, createdAt: 1 });
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    await service.updatePersona({ strict: true }, "human");
+    const strict = await service.submitDistill({ groupId, summary }, "agent");
+    expect(strict.ok && strict.verdict !== "pending").toBe(false);
+    for (const id of ids) expect(getMemory(env, id)?.status).toBe("active");
+    await service.updatePersona({ strict: false }, "human");
+    const result = await service.submitDistill({ groupId, summary }, "human");
+    expect(result.id).toBe(prior.id);
+    expect((await service.undo(result.undoId!, "human")).ok).toBe(true);
+    expect(getMemory(env, prior.id!)?.content).toBe(summary);
+    expect(getLinks(env, prior.id!).filter(l => l.kind === "merged")).toMatchObject([{ dst: ids[0], weight: 0.5 }]);
+    expect(service.backlog().groups).toHaveLength(1);
+  });
+
+  it("低覆盖默认自动跳过，保留原文且下一次 dream 不重排同组", async () => {
+    const ids = seedGroup();
+    service.config.searchTerms.enabled = false;
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    const r = await service.submitDistill({ groupId, summary: "量子计算机明年将全面取代传统服务器架构" }, "agent");
+    expect(r).toMatchObject({ ok: true, verdict: "skipped" });
+    expect(r.coverage!).toBeLessThan(0.8);
+    expect(service.listCandidates("pending")).toHaveLength(0);
+    expect(service.curateLine("new")).toBe("");
+    service.consolidate("human");
+    expect(service.backlog().groups).toHaveLength(0);
+    for (const id of ids) expect(getMemory(env, id)?.status).toBe("active");
+  });
+
+  it.each(["time", "co-session", "co-recall", "merged"])("仅 %s 边不足以归纳无关原文", (kind) => {
+    seedGroup();
+    env.db.prepare("UPDATE links SET kind = ?").run(kind);
+    env.db.prepare("UPDATE fact SET content = id").run();
+    service.consolidate("human");
+    expect(service.backlog().groups).toHaveLength(0);
+  });
+
+  it("入队后成员跨项目，既不展示也不允许旧组提交", async () => {
+    const ids = seedGroup();
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    env.db.prepare("UPDATE fact SET project = 'other' WHERE id = 'g2'").run();
+    expect(service.backlog().groups).toHaveLength(0);
+    expect((await service.submitDistill({ groupId, summary: "忆织打包流程" }, "agent")).ok).toBe(false);
+    for (const id of ids) expect(getMemory(env, id)?.status).toBe("active");
+    service.consolidate("human");
+    expect(listDistillGroups(env, "open")).toHaveLength(0);
+  });
+
+  it.each(["strict", "autoAccept", "topic"])("显式 %s 策略下低覆盖仍须人工确认", async (policy) => {
+    if (policy === "strict") await service.updatePersona({ strict: true }, "human");
+    if (policy === "autoAccept") service.config.governance.autoAcceptLowRisk = false;
+    if (policy === "topic") service.config.governance.requireConfirmFor.push("topic");
     const ids = seedGroup();
     service.consolidate("human");
     const gid = service.backlog().groups[0].groupId;

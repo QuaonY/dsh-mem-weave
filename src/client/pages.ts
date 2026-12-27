@@ -42,6 +42,41 @@ export const PAGES: PageDef[] = [
   { key: "advanced", labelKey: "nav.advanced", render: pageAdvanced, load: loadAdvanced },
 ];
 
+interface NavItem { key: string; labelKey: string }
+const groups = [
+  { labelKey: "nav.overview", pages: ["overview"] },
+  { labelKey: "nav.persona", pages: ["persona", "profile"] },
+  { labelKey: "nav.memory", pages: ["memory", "candidates"] },
+  { labelKey: "nav.management", pages: ["govern", "inject"] },
+  { labelKey: "nav.settings", pages: ["data", "advanced"] },
+];
+const subLabels: Record<string, string> = { persona: "nav.aiPersona", memory: "nav.manageMemory", data: "nav.restore", advanced: "nav.preferences" };
+
+function tabs(items: NavItem[], selected: string, label: string, primary = false): HTMLElement {
+  const nav = el("nav", { class: primary ? "mw-nav mw-primary" : "mw-nav mw-secondary", role: "tablist", "aria-label": label });
+  const id = (key: string) => (primary && key !== "overview" ? "mw-group-" : "mw-tab-") + key;
+  for (const [index, item] of items.entries()) {
+    const active = item.key === selected;
+    const select = (key: string) => void navigate(key).then(() => rootEl?.querySelector<HTMLElement>("#" + id(key))?.focus());
+    nav.appendChild(el("button", {
+      type: "button", role: "tab", id: id(item.key),
+      class: "mw-tab" + (active ? " mw-active" : ""),
+      "aria-selected": String(active), "aria-controls": "mw-panel", tabindex: active ? "0" : "-1",
+      text: t(item.labelKey, state.lang),
+      onclick: () => { if (!active) select(item.key); },
+      onkeydown: (raw: Event) => {
+        const key = (raw as KeyboardEvent).key;
+        const last = items.length - 1;
+        const next = key === "Home" ? 0 : key === "End" ? last : key === "ArrowRight" ? (index + 1) % items.length : key === "ArrowLeft" ? (index + last) % items.length : -1;
+        if (next < 0) return;
+        raw.preventDefault();
+        if (next !== index) select(items[next].key);
+      },
+    }));
+  }
+  return nav;
+}
+
 let rootEl: HTMLElement | null = null;
 
 export function setRoot(root: HTMLElement | null): void {
@@ -86,37 +121,15 @@ export function render(): void {
   ensureStyles();
 
   const page = PAGES.find((p) => p.key === state.tab) ?? PAGES[0];
-  const nav = el("nav", { class: "mw-nav", role: "tablist", "aria-label": t("settings.navigation", state.lang) });
-  for (const p of PAGES) {
-    const active = state.tab === p.key;
-    nav.appendChild(
-      el("button", {
-        type: "button",
-        role: "tab",
-        id: "mw-tab-" + p.key,
-        class: "mw-tab" + (active ? " mw-active" : ""),
-        "aria-selected": active ? "true" : "false",
-        "aria-controls": "mw-panel",
-        tabindex: active ? "0" : "-1",
-        text: t(p.labelKey, state.lang),
-        onclick: () => navigate(p.key),
-        onkeydown: (rawEvent: Event) => {
-          const event = rawEvent as KeyboardEvent;
-          const current = PAGES.findIndex((item) => item.key === p.key);
-          let next = current;
-          if (event.key === "Home") next = 0;
-          else if (event.key === "End") next = PAGES.length - 1;
-          else if (event.key === "ArrowRight") next = (current + 1) % PAGES.length;
-          else if (event.key === "ArrowLeft") next = (current + PAGES.length - 1) % PAGES.length;
-          else return;
-          event.preventDefault();
-          const target = PAGES[next];
-          void navigate(target.key).then(() => document.getElementById("mw-tab-" + target.key)?.focus());
-        },
-      }),
-    );
+  const group = groups.find(g => g.pages.includes(page.key));
+  const primary = groups.map(g => ({ key: g.pages[0], labelKey: g.labelKey }));
+  rootEl.appendChild(tabs(primary, group?.pages[0] ?? page.key, t("settings.navigation", state.lang), true));
+  if (group && group.pages.length > 1) {
+    const items = group.pages.map(key => ({ key, labelKey: subLabels[key] ?? PAGES.find(p => p.key === key)!.labelKey }));
+    rootEl.appendChild(tabs(items, page.key, t(group.labelKey, state.lang)));
+  } else if (!group) {
+    rootEl.appendChild(tabs([page], page.key, t(page.labelKey, state.lang)));
   }
-  rootEl.appendChild(nav);
 
   const bannerText = state.readonly
     ? t("banner.readonly", state.lang)

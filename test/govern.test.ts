@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { openWeaveDb, type WeaveEnv } from "../src/store/db";
 import { ensureSchema } from "../src/store/migrate";
+import { SCHEMA_VERSION } from "../src/store/schema";
 import { MERGE_THRESHOLD, scanSensitive, similar, writeMemory } from "../src/store/govern";
 import {
   archiveMemory,
@@ -137,8 +138,113 @@ describe("去重与近似合并", () => {
   });
 });
 
-describe("语义键冲突冻结", () => {
-  it("同 semanticKey 不同内容 → E_CONFLICT，双条不注入，冻结候选 + 开放冲突", async () => {
+describe("语义键更新与隔离", () => {
+  const base = { level: "fact", project: "alpha", semanticKey: "build.port", content: "本地开发环境的默认服务监听端口为 8080" } as const;
+  it("v15 升级保留原行与归档状态，重复迁移后仍按范围约束空值", async () => {
+    const a = await writeMemory(env, base, "human");
+    const b = await writeMemory(env, { level: "fact", content: "原有归档记录" }, "human");
+    archiveMemory(env, b.id!, "human");
+    env.db.exec(`DROP INDEX ux_fact_scoped_hash;
+      CREATE UNIQUE INDEX ux_fact_hash ON fact(hash) WHERE hash IS NOT NULL;
+      UPDATE schema_version SET version = 15`);
+    const rows = () => env.db.prepare("SELECT * FROM fact ORDER BY id").all();
+    const before = rows();
+    ensureSchema(env);
+    ensureSchema(env);
+    expect(rows()).toEqual(before);
+    expect(env.db.prepare("SELECT version FROM schema_version").get()).toMatchObject({ version: SCHEMA_VERSION });
+    expect(() => env.db.exec(`INSERT INTO fact(id, content, hash, project, section, semantic_key)
+      SELECT 'duplicate', content, hash, '', ' ', '' FROM fact WHERE status='archived'`)).toThrow(/UNIQUE/);
+    const other = await writeMemory(env, { ...base, project: "beta" }, "human");
+    expect(other.ok).toBe(true);
+    expect(other.id).not.toBe(a.id);
+    const copy = await writeMemory(env, { level: "fact", content: "原有归档记录", project: "beta" }, "human");
+    expect(copy.ok).toBe(true);
+    expect(getMemory(env, b.id!)?.status).toBe("archived");
+    expect(await writeMemory(env, { level: "fact", content: "原有归档记录", project: " ", semanticKey: "" }, "human"))
+      .toMatchObject({ id: b.id, deduped: true });
+  });
+
+  it.each([{ project: "beta" }, { section: "other" }, { level: "project" as const }, { semanticKey: "test.port" }])("相同正文跨域独立，改回相同值不串行 %j", async change => {
+    const a = await writeMemory(env, base, "human");
+    const b = await writeMemory(env, { ...base, ...change }, "agent");
+    expect(b.ok).toBe(true);
+    expect(b.id).not.toBe(a.id);
+    const content = base.content.replace("8080", "9090");
+    expect(await writeMemory(env, { ...base, content }, "agent")).toMatchObject({ id: a.id, verdict: "accepted" });
+    expect(getMemory(env, b.id!)?.content).toBe(base.content);
+    expect(await writeMemory(env, base, "agent")).toMatchObject({ id: a.id, verdict: "accepted" });
+    expect(await writeMemory(env, { ...base, ...change }, "agent")).toMatchObject({ id: b.id, deduped: true });
+  });
+
+  it.each([
+    ["user.likes", "用户喜欢咖啡", "用户不喜欢咖啡"],
+    ["user.reply.language", "用户偏好的回复语言：中文", "用户偏好的回复语言：中文和英语"],
+    ["general", "甲的端口为 8080", "甲的端口改为 9090"],
+    ["build.port", "前端端口为 8080", "后端端口改为 9090"],
+    ["build.port", "前端端口为 8080", "改为 9090"],
+  ])("不能仅凭同键覆盖：%s / %s / %s", async (semanticKey, content, next) => {
+    const spec = { ...base, level: semanticKey.startsWith("user.") ? "user" as const : "fact" as const, semanticKey, content };
+    const a = await writeMemory(env, spec, "human");
+    expect(await writeMemory(env, { ...spec, content: next }, "agent")).toMatchObject({ verdict: "rejected" });
+    expect(listConflicts(env, "open")).toHaveLength(0);
+    expect(getMemory(env, a.id!)?.content).toBe(content);
+  });
+
+  it("不同有效期不可去重、恢复或自动覆盖", async () => {
+    const validTo = Date.now() + 60000;
+    const a = await writeMemory(env, { ...base, validTo }, "human");
+    expect((await writeMemory(env, base, "human")).verdict).toBe("rejected");
+    expect((await writeMemory(env, { ...base, validTo: validTo + 1000, content: base.content.replace("8080", "9090") }, "agent")).verdict).toBe("rejected");
+    expect(listConflicts(env, "open")).toHaveLength(0);
+    expect(getMemory(env, a.id!)).toMatchObject({ content: base.content, validTo });
+    archiveMemory(env, a.id!, "human");
+    expect((await writeMemory(env, base, "human")).verdict).toBe("rejected");
+    expect(getMemory(env, a.id!)?.status).toBe("archived");
+  });
+
+  it("同键纠正优先于近似合并，旧版本写入更新台账", async () => {
+    const a = await writeMemory(env, base, "human");
+    const content = base.content.replace("8080", "9090");
+    expect(await writeMemory(env, { ...base, content }, "agent")).toMatchObject({ verdict: "accepted", id: a.id });
+    expect(getMemory(env, a.id!)?.content).toBe(content);
+    expect(JSON.parse(listUndo(env, 0).find(u => u.action === "memory.update")!.payload)).toMatchObject({ before: { content: base.content } });
+    expect(listConflicts(env, "open")).toHaveLength(0);
+    expect(listCandidates(env)).toHaveLength(0);
+  });
+
+  it.each([{ project: "beta" }, { section: "other" }, { level: "project" as const }, { semanticKey: "test.port" }])("不同范围或键独立写入 %j", async change => {
+    const a = await writeMemory(env, base, "human");
+    const b = await writeMemory(env, { ...base, ...change, content: base.content.replace("8080", "9090") }, "agent");
+    expect(b.verdict).toBe("accepted");
+    expect(b.id).not.toBe(a.id);
+    expect(getMemory(env, a.id!)?.content).toBe(base.content);
+  });
+
+  it("无键长句中的否定纠正不能被近似合并吞掉", async () => {
+    const content = "本地开发环境的默认服务启动时启用自动备份功能";
+    await writeMemory(env, { level: "fact", content }, "human");
+    const b = await writeMemory(env, { level: "fact", content: content.replace("启用", "不启用") }, "human");
+    expect(b.verdict).toBe("accepted");
+  });
+
+  it.each(["可能改为 9090", "端口暂未确定", "端口是 9090 吗？"])("模糊同键不覆盖也不冻结：%s", async content => {
+    const a = await writeMemory(env, base, "human");
+    const b = await writeMemory(env, { ...base, content }, "human");
+    expect(b.verdict).toBe("rejected");
+    expect(getMemory(env, a.id!)?.content).toBe(base.content);
+    expect(listConflicts(env, "open")).toHaveLength(0);
+  });
+
+  it.each([{ autoAccept: false }, { requireConfirmFor: ["fact"] }, { content: "删除旧端口" }, { tier: "core" as const }, { isSensitive: true }])("受保护的同键更新不可自动覆盖 %j", async change => {
+    const a = await writeMemory(env, base, "human");
+    const b = await writeMemory(env, { ...base, content: base.content.replace("8080", "9090"), ...change }, "agent");
+    expect(b.verdict).toBe("frozen");
+    expect(getMemory(env, a.id!)?.content).toBe(base.content);
+  });
+
+  it("严格模式同 semanticKey 不同内容 → 冻结候选 + 开放冲突", async () => {
+    updatePersona(env, { strict: true }, "human");
     const a = await writeMemory(
       env,
       { level: "fact", content: "主人偏爱像素风的游戏美术风格", semanticKey: "pref.art-style" },

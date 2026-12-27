@@ -97,7 +97,7 @@ import {
   countByLevel,
   decideCandidate,
   defaultPersona,
-  findActiveByHash,
+  findScopedByHash,
   findConflictingSemanticKey,
   forgetMemory,
   getCandidate,
@@ -107,6 +107,7 @@ import {
   getLinks,
   getMemory,
   getPersona,
+  existingRevision,
   insertCandidate as insertCandidateRow,
   insertMemory,
   listCandidates,
@@ -126,7 +127,7 @@ import {
   type PersonaHistoryRow,
   type UndoRow,
 } from "../store/dao";
-import { similar, scanSensitiveContent, MAX_CONTENT, type WriteInput, type WriteOutcome } from "../store/govern";
+import { preferenceItem, sameValidity, similar, scanSensitiveContent, MAX_CONTENT, type WriteInput, type WriteOutcome } from "../store/govern";
 import {
   clearMirror,
   rebuildMirror,
@@ -226,6 +227,7 @@ import {
 /** 接受后要真正写进记忆的 L2 写入候选（把关分流过来的） */
 const WRITE_REASONS = new Set(["strict-mode-need-human", "level-need-confirm", "delete-nature", "auto-accept-off", "distill-rules"]);
 import { bumpRelation as bumpRelationStore, type RelationPatch, type RelationResult } from "../store/relation";
+import { conflictStamp } from "./conflict-stamp";
 import { LAYER_TABLES, SCHEMA_VERSION } from "../store/schema";
 import { runHealthCheck, type HealthReport } from "../store/health";
 import { getQueueDetail, getQueueStats, type QueueDetail, type QueueStats } from "../store/queue-monitor";
@@ -300,6 +302,8 @@ import {
 import {
   annotate as writeAnnotate,
   archive as writeArchive,
+  archiveInTransaction,
+  reviseInTransaction,
   forget as writeForget,
   remember as writeRemember,
   restore as writeRestore,
@@ -360,6 +364,7 @@ export interface WeaveConfig {
   /** 压缩后重放 */
   replay: { enabled: boolean };
   write: {
+    autoMemory?: boolean;
     surprise: { enabled: boolean };
     sourceWeight: { enabled: boolean };
     containment: { enabled: boolean; jaccard: number; containment: number };
@@ -479,6 +484,7 @@ export function defaultConfig(dataDir: string): WeaveConfig {
     reflect: { enabled: true, afterToolSteps: 7 },
     replay: { enabled: true },
     write: {
+      autoMemory: true,
       surprise: { enabled: true },
       sourceWeight: { enabled: true },
       containment: { enabled: true, jaccard: 0.6, containment: 0.78 },
@@ -530,6 +536,31 @@ const VALID_LEVELS = new Set<string>(LEVEL_ORDER);
 
 
 /** 导入条目分类：可入库 / 重复跳过 / 语义键冲突不并入 / 非法跳过 */
+function importScope(e: MemoryEntry): string {
+  return JSON.stringify([e.level, e.project?.trim() ?? "", e.section?.trim() ?? "", e.semanticKey?.trim() ?? ""]);
+}
+
+function importClassifier(env: WeaveEnv) {
+  const seen = new Map<string, Map<string, number | null>>();
+  return (entry: MemoryEntry) => {
+    const kind = classifyImportEntry(env, entry);
+    if (kind !== "ok") return kind;
+    const scope = importScope(entry);
+    const item = preferenceItem(entry);
+    const key = item ? `item:${item}` : `hash:${contentHash(entry.content)}`;
+    const expiry = entry.validTo ?? null;
+    const prior = seen.get(scope);
+    if (prior?.has(key)) return prior.get(key) === expiry ? "dup" : "conflict";
+    if (prior && entry.semanticKey) {
+      const [firstKey, firstExpiry] = prior.entries().next().value!;
+      if (!item || !firstKey.startsWith("item:") || firstExpiry !== expiry) return "conflict";
+    }
+    if (prior) prior.set(key, expiry);
+    else seen.set(scope, new Map([[key, expiry]]));
+    return "ok";
+  };
+}
+
 function classifyImportEntry(
   env: WeaveEnv,
   e: MemoryEntry | null | undefined,
@@ -537,12 +568,15 @@ function classifyImportEntry(
   if (!e || typeof e.content !== "string" || e.content.trim().length === 0 || e.content.trim().length > MAX_CONTENT) return "invalid";
   if (!VALID_LEVELS.has(e.level) || scanSensitiveContent(e.content)) return "invalid";
   const hash = contentHash(e.content);
-  if (findActiveByHash(env, hash)) return "dup";
-  if (
-    e.semanticKey &&
-    findConflictingSemanticKey(env, e.semanticKey).some((c) => c.content !== e.content)
-  ) {
-    return "conflict";
+  const existing = findScopedByHash(env, hash, e);
+  if (existing) return existing.validTo === (e.validTo ?? null) ? "dup" : "conflict";
+  if (e.semanticKey) {
+    const item = preferenceItem(e);
+    for (const prior of findConflictingSemanticKey(env, e.semanticKey.trim(), e)) {
+      const other = preferenceItem(prior);
+      if (!item || !other || prior.validTo !== (e.validTo ?? null)) return "conflict";
+      if (item === other) return "dup";
+    }
   }
   return "ok";
 }
@@ -889,14 +923,18 @@ export class WeaveService {
     const r = await this.env.withWrite(() => updatePersona(this.env, patch, actor, expectedVersion));
     this.scheduleMirror();
     // persona 更新后自动 reload S1
-    if (r.ok && this.reloadHook) {
+    if (r.ok) this.reloadPersona();
+    return r;
+  }
+
+  private reloadPersona(): void {
+    if (this.reloadHook) {
       try {
         this.reloadHook();
       } catch (e) {
         this.warn?.("persona reload failed: " + String(e));
       }
     }
-    return r;
   }
 
   renderPersona(modelHint?: string): { prefix: string; thinking: string; suffix: string; blocks: string[]; warn: string[] } {
@@ -1123,7 +1161,7 @@ export class WeaveService {
 
   /**
    * S2 weave_distill：提交归纳或跳过。
-   * 敏感词直接拒；覆盖率 < coverage 转 L2 候选交主人审；否则照常过四级把关写 topic（section=distilled）
+   * 敏感词拒绝；低覆盖默认跳过并保留原文，显式严格策略才送审。
    * 成员建 merged 边并归档，写撤销台账。
    */
   async submitDistill(
@@ -1134,7 +1172,7 @@ export class WeaveService {
       {
         env: this.env,
         config: this.config,
-        remember: (input, actor2, meta) => this.remember(input, actor2, meta),
+        writeHost: this.writeDeps(),
         termsSensitive: () => this.termsSensitive(),
         scheduleMirror: () => this.scheduleMirror(),
       },
@@ -1217,7 +1255,7 @@ export class WeaveService {
   async undo(
     id: string,
     actor: string = "human",
-  ): Promise<{ ok: boolean; code?: ErrCode; message?: string; action?: string }> {
+  ): ReturnType<typeof writeUndo> {
     return writeUndo(this.writeDeps(), id, actor);
   }
 
@@ -1263,7 +1301,7 @@ export class WeaveService {
   proposeRevise(entry: MemoryEntry, patch: Partial<MemoryEntry>, actor: string): string {
     const id = newId();
     const proposed = { ...entry, ...patch, id: entry.id, level: entry.level };
-    insertCandidateRow(this.env, {
+    const candidate: CandidateRow = {
       id,
       level: entry.level,
       project: proposed.project,
@@ -1280,8 +1318,12 @@ export class WeaveService {
       createdAt: Date.now(),
       decidedAt: null,
       decidedBy: null,
-      patch,
-    });
+      // patch 中的版本信息只用于审批前比对，不交给 revise 写回。
+      patch: { ...patch, updatedAt: entry.updatedAt, hash: contentHash(entry.content) },
+    };
+    const existing = existingRevision(this.env, candidate);
+    if (existing) return existing;
+    insertCandidateRow(this.env, candidate);
     addAudit(this.env, {
       actor,
       action: "memory.revise.propose",
@@ -1472,93 +1514,64 @@ export class WeaveService {
     actor: string,
     targetId?: string,
   ): Promise<{ ok: boolean; code?: ErrCode; message?: string; promoted?: boolean; version?: number }> {
-    if (verdict === "accepted") {
-      const revision = getCandidate(this.env, id);
-      if (revision?.reason === "revise-need-human") {
-        if (revision.verdict !== "pending") return { ok: false, code: "E_VALID", message: "revision proposal is no longer pending" };
-        if (actor !== "human") return { ok: false, code: "E_PERM", message: "memory revision requires human approval" };
-        if (!revision.patch || !revision.mergedInto) {
-          return { ok: false, code: "E_VALID", message: "revision proposal is incomplete; create a new proposal" };
-        }
-        const target = getMemory(this.env, revision.mergedInto);
-        if (!target || target.level !== revision.level) {
-          return { ok: false, code: "E_VALID", message: "revision target no longer exists" };
-        }
-        const applied = await this.revise(target.id, revision.patch, actor, target.updatedAt);
-        if (!applied.ok) return { ok: false, code: applied.code ?? "E_VALID", message: "message" in applied ? applied.message : "revision could not be applied" };
-      }
+    type Result = { ok: boolean; code?: ErrCode; message?: string; promoted?: boolean; version?: number };
+    class Rejected extends Error {
+      constructor(readonly result: Result) { super(result.message); }
+    }
+    let reload = false;
+    const result = await this.env.withWrite<Result>(() => {
       const cand = getCandidate(this.env, id);
-      // 接受契约复核 = 停用这条契约（只有人能做；修改文字走人格页）
-      if (cand && cand.reason === REVIEW_REASON) {
-        if (actor !== "human") return { ok: false, code: "E_PERM", message: "persona contract change requires actor=human" };
-        if (cand.verdict !== "pending") return { ok: false, code: "E_VALID", message: "review is no longer pending" };
-        const contracts = (this.persona().config.contracts ?? []).filter((c) => c);
-        const hit = contracts.find((c) => c.id === cand.mergedInto);
-        if (hit && hit.on) {
-          const r = await this.updatePersona({ contracts: contracts.map((c) => (c.id === hit.id ? { ...c, on: false } : c)) }, actor);
-          if (!r.ok) return { ok: false, code: r.code ?? "E_DB", message: "contract update failed" };
-        }
-        const r2 = decideCandidate(this.env, id, verdict, actor, targetId);
-        this.scheduleMirror();
-        return { ok: r2.ok, code: r2.code };
+      if (!cand || cand.verdict !== "pending") return { ok: false, code: "E_VALID", message: "candidate is not pending" };
+      if (actor !== "human") return { ok: false, code: "E_PERM", message: "candidate decision requires human review" };
+      if (verdict !== "accepted" && verdict !== "rejected" && verdict !== "merged") return { ok: false, code: "E_VALID" };
+      if (verdict === "merged" && (!targetId || !getMemory(this.env, targetId))) return { ok: false, code: "E_VALID", message: "merge target not found" };
+      // 先关当前候选，避免约定结算把本条再拒绝一次。动作失败必须抛出以回滚裁决和审计。
+      const decision = decideCandidate(this.env, id, verdict, actor, verdict === "merged" ? targetId : undefined);
+      if (!decision.ok) throw new Rejected(decision);
+      if (verdict === "merged") return decision;
+      const applied = this.applyCandidate(cand, verdict, actor);
+      if (!applied.ok) throw new Rejected(applied);
+      reload = applied.version !== undefined;
+      if (verdict === "accepted" && cand.reason !== REVIEW_REASON && cand.reason !== PROMISE_DUE_REASON) {
+        try { bumpRelationStore(this.env, { trustDelta: 0.05 }, actor); } catch { /* 关系联动不影响裁决 */ }
       }
-      if (cand && cand.reason === PROMOTION_REASON) {
-        if (actor !== "human") {
-          return { ok: false, code: "E_PERM", message: "persona contract write requires actor=human" };
-        }
-        const lessonId = cand.mergedInto ?? id;
-        const text = cand.content.trim().slice(0, CONTRACT_TEXT_MAX);
-        const cfg = this.persona().config;
-        const contracts = (cfg.contracts ?? []).filter((c) => c);
-        const cid = CONTRACT_ID_PREFIX + lessonId;
-        if (!contracts.some((c) => c.id === cid)) {
-          if (contracts.length >= 40) {
-            return { ok: false, code: "E_VALID", message: "contracts full (max 40)" };
-          }
-          contracts.push({ id: cid, text, on: true });
-          const r = await this.updatePersona({ contracts }, actor);
-          if (!r.ok) return { ok: false, code: r.code ?? "E_DB", message: "contract write failed" };
-          const r2 = decideCandidate(this.env, id, verdict, actor, targetId);
-          try {
-            bumpRelationStore(this.env, { trustDelta: 0.05 }, actor);
-          } catch {
-            // 同上
-          }
-          this.scheduleMirror();
-          return { ok: r2.ok, code: r2.code, promoted: true, version: r.version };
-        }
-      }
+      return applied;
+    }).catch((e): Result => e instanceof Rejected ? e.result : { ok: false, code: "E_DB", message: String(e) });
+    if (result.ok) {
+      this.scheduleMirror();
+      if (reload) this.reloadPersona();
     }
-    const pre = getCandidate(this.env, id);
-    if (pre && pre.verdict === "pending" && (verdict === "accepted" || verdict === "rejected")) {
-      const applied = this.applyCandidate(pre, verdict, actor);
-      if (!applied.ok) return applied;
-    }
-    const r = decideCandidate(this.env, id, verdict, actor, targetId);
-    // 事件驱动：主人接受确认 → 关系小步上调
-    if (r.ok && verdict === "accepted" && actor === "human") {
-      try {
-        bumpRelationStore(this.env, { trustDelta: 0.05 }, actor);
-      } catch {
-        // 同上
-      }
-    }
-    this.scheduleMirror();
-    return r;
+    return result;
   }
 
-  /**
-   * 候选裁决的落地动作（decideCandidate 改 verdict 之前执行；失败则不改 verdict）。
-   * - 把关分流来的写入候选 + 设为准则：接受 = 真正写入记忆（同正文已在库则跳过）；
-   * - 建议归档：接受 = 归档；拒绝 = 改回 active 并清过期时间（不然下次 dream 又标 stale）；
-   * - 建议常驻：接受 = tier 改 core。
-   * 以上都只认 actor=human（rules / 常驻影响每个会话）。
-   */
+  /** 与候选终态同一同步事务，不在这里嵌套 withWrite。 */
   private applyCandidate(
-    cand: ReturnType<typeof getCandidate> & object,
+    cand: CandidateRow,
     verdict: "accepted" | "rejected",
     actor: string,
-  ): { ok: boolean; code?: ErrCode; message?: string } {
+  ): { ok: boolean; code?: ErrCode; message?: string; promoted?: boolean; version?: number } {
+    if (verdict === "accepted" && (cand.reason === "revise-need-human" || cand.reason === "merge-with-new-info")) {
+      const target = cand.mergedInto && getMemory(this.env, cand.mergedInto);
+      if (!target || target.level !== cand.level || !cand.patch) return { ok: false, code: "E_VALID", message: "invalid revision proposal" };
+      const { updatedAt, hash, ...patch } = cand.patch;
+      if ((hash && hash !== contentHash(target.content)) || (updatedAt === undefined && target.updatedAt > cand.createdAt)) {
+        return { ok: false, code: "E_CAS", message: "revision target changed" };
+      }
+      return reviseInTransaction(this.writeDeps(), target.id, patch, actor, updatedAt);
+    }
+    if (verdict === "accepted" && (cand.reason === REVIEW_REASON || cand.reason === PROMOTION_REASON)) {
+      const contracts = (this.persona().config.contracts ?? []).filter(Boolean);
+      if (cand.reason === REVIEW_REASON) {
+        if (!contracts.some(c => c.id === cand.mergedInto && c.on)) return { ok: true };
+        return updatePersona(this.env, { contracts: contracts.map(c => c.id === cand.mergedInto ? { ...c, on: false } : c) }, actor);
+      }
+      const cid = CONTRACT_ID_PREFIX + (cand.mergedInto ?? cand.id);
+      if (contracts.some(c => c.id === cid)) return { ok: true };
+      if (contracts.length >= 40) return { ok: false, code: "E_VALID", message: "contracts full (max 40)" };
+      contracts.push({ id: cid, text: cand.content.trim().slice(0, CONTRACT_TEXT_MAX), on: true });
+      const r = updatePersona(this.env, { contracts }, actor);
+      return { ...r, promoted: r.ok };
+    }
     // 确认约定结果。接受 = 兑现，拒绝 = 落空；只认人（不自动判落空）
     if (cand.reason === PROMISE_DUE_REASON) {
       if (actor !== "human") return { ok: false, code: "E_PERM", message: cand.reason + " requires actor=human" };
@@ -1582,7 +1595,7 @@ export class WeaveService {
       const ts = Date.now();
       const mid = newId();
       const hash = contentHash(cand.content);
-      const taken = !!this.env.db.prepare("SELECT 1 FROM " + LAYER_TABLES.topic + " WHERE hash = ?").get(hash);
+      const taken = findScopedByHash(this.env, hash, { level: "topic", project: cand.project, section: "distilled" });
       insertMemory(this.env, {
         id: mid,
         level: "topic",
@@ -1617,16 +1630,16 @@ export class WeaveService {
       if (verdict !== "accepted" || cand.level === "persona") return { ok: true };
       const level = cand.level as Level;
       const hash = contentHash(cand.content);
-      if (findActiveByHash(this.env, hash)) return { ok: true };
+      const taken = findScopedByHash(this.env, hash, { level, project: cand.project, section: cand.section, semanticKey: cand.reason === "distill-rules" ? null : cand.semanticKey });
       const ts = Date.now();
+      if (!sameValidity(taken, cand, ts)) return { ok: false, code: "E_VALID", message: "validity differs or is not current" };
+      if (taken?.status === "active") return { ok: true };
       const mid = newId();
-      // 同正文的已归档行占着唯一索引 → 不带 hash 写入（与旧行区分靠 id）
-      const taken = !!this.env.db.prepare("SELECT 1 FROM " + LAYER_TABLES[level] + " WHERE hash = ?").get(hash);
       insertMemory(this.env, {
         id: mid,
         level,
         project: cand.project,
-        section: null,
+        section: cand.section ?? null,
         content: cand.content,
         keywords: cand.keywords,
         importance: cand.importance,
@@ -1634,7 +1647,7 @@ export class WeaveService {
         semanticKey: cand.reason === "distill-rules" ? null : cand.semanticKey,
         confidence: null,
         validFrom: ts,
-        validTo: null,
+        validTo: cand.validTo ?? null,
         evidence: cand.evidence,
         hash: taken ? null : hash,
         source: actor,
@@ -1651,16 +1664,16 @@ export class WeaveService {
     if (!target) return { ok: true };
     if (kind === "archive") {
       if (verdict === "accepted") {
-        if (target.status !== "archived") this.archive(target.id, actor);
+        archiveInTransaction(this.writeDeps(), target.id, actor);
       } else if (target.status === "stale") {
         reviseMemory(this.env, target.id, { status: "active", validTo: null }, actor);
-        appendUndo(this.env, { actor, action: "dream.status", target: target.id, payload: { before: { status: "stale", validTo: target.validTo } } });
+        appendUndo(this.env, { actor, action: "dream.status", target: target.id, payload: { before: { status: "stale", validTo: target.validTo }, after: { status: "active", validTo: null } } });
       }
       return { ok: true };
     }
     if (verdict === "accepted" && target.tier !== "core") {
       reviseMemory(this.env, target.id, { tier: "core" }, actor);
-      appendUndo(this.env, { actor, action: "memory.update", target: target.id, payload: { before: { tier: target.tier } } });
+      appendUndo(this.env, { actor, action: "memory.update", target: target.id, payload: { before: { tier: target.tier }, after: { tier: "core" } } });
     }
     return { ok: true };
   }
@@ -1685,6 +1698,21 @@ export class WeaveService {
    * 不选它时候选记为 rejected。整次裁决写一条 undo，可在治理页撤销。
    */
   resolveConflict(id: string, winnerId: string | null, actor: string): { ok: boolean; code?: ErrCode; message?: string; memoryId?: string } {
+    if (actor !== "human") return { ok: false, code: "E_PERM" };
+    const db = this.env.db;
+    db.exec("SAVEPOINT resolve_conflict");
+    try {
+      const result = this.resolveInTransaction(id, winnerId, actor);
+      if (!result.ok) db.exec("ROLLBACK TO resolve_conflict");
+      db.exec("RELEASE resolve_conflict");
+      return result;
+    } catch (err) {
+      db.exec("ROLLBACK TO resolve_conflict; RELEASE resolve_conflict");
+      return { ok: false, code: "E_DB", message: String(err) };
+    }
+  }
+
+  private resolveInTransaction(id: string, winnerId: string | null, actor: string): { ok: boolean; code?: ErrCode; message?: string; memoryId?: string } {
     const conflict = listConflicts(this.env).find((c) => c.id === id);
     if (!conflict) return { ok: false, code: "E_VALID", message: "conflict not found" };
     if (conflict.status !== "open") return { ok: false, code: "E_VALID", message: "conflict already resolved" };
@@ -1709,12 +1737,18 @@ export class WeaveService {
         const ts = Date.now();
         const mid = newId();
         const hash = contentHash(cand.content);
-        const taken = !!this.env.db.prepare("SELECT 1 FROM " + LAYER_TABLES[level] + " WHERE hash = ?").get(hash);
+        const taken = findScopedByHash(this.env, hash, { level, project: cand.project, section: cand.section, semanticKey: cand.semanticKey });
+        if (!sameValidity(taken, cand, ts)) return { ok: false, code: "E_VALID", message: "validity differs or is not current" };
+        if (taken?.status === "active") {
+          memoryId = taken.id;
+          decideCandidate(this.env, cand.id, "accepted", actor, memoryId);
+          continue;
+        }
         insertMemory(this.env, {
           id: mid,
           level,
           project: cand.project,
-          section: null,
+          section: cand.section ?? null,
           content: cand.content,
           keywords: cand.keywords,
           importance: cand.importance,
@@ -1722,7 +1756,7 @@ export class WeaveService {
           semanticKey: cand.semanticKey,
           confidence: null,
           validFrom: ts,
-          validTo: null,
+          validTo: cand.validTo ?? null,
           evidence: cand.evidence,
           hash: taken ? null : hash,
           source: actor,
@@ -1739,7 +1773,7 @@ export class WeaveService {
         decideCandidate(this.env, cand.id, "rejected", actor);
       }
     }
-    appendUndo(this.env, { actor, action: "conflict.resolve", target: id, payload: undo });
+    appendUndo(this.env, { actor, action: "conflict.resolve", target: id, payload: { ...undo, stamp: conflictStamp(this.env, id, undo.created) } });
     this.scheduleMirror();
     return { ok: true, memoryId };
   }
@@ -2485,19 +2519,9 @@ export class WeaveService {
     let adds = 0;
     let skips = 0;
     let conflicts = 0;
-    const seenHashes = new Set<string>();
-    const seenSemantic = new Map<string, string>();
+    const classify = importClassifier(this.env);
     for (const e of memories) {
-      let kind = classifyImportEntry(this.env, e);
-      if (kind === "ok") {
-        const hash = contentHash(e.content);
-        if (seenHashes.has(hash)) kind = "dup";
-        else if (e.semanticKey && seenSemantic.has(e.semanticKey) && seenSemantic.get(e.semanticKey) !== e.content) kind = "conflict";
-        else {
-          seenHashes.add(hash);
-          if (e.semanticKey) seenSemantic.set(e.semanticKey, e.content);
-        }
-      }
+      const kind = classify(e);
       if (kind === "ok") adds += 1;
       else if (kind === "conflict") conflicts += 1;
       else skips += 1;
@@ -2531,21 +2555,11 @@ export class WeaveService {
     try {
       backup = this.env.backup("before-import");
       const memories = Array.isArray(payload.memories) ? (payload.memories as MemoryEntry[]) : [];
-      const seenHashes = new Set<string>();
-      const seenSemantic = new Map<string, string>();
+      const classify = importClassifier(this.env);
       const reservedIds = new Set<string>();
       const additions: MemoryEntry[] = [];
       for (const e of memories) {
-        let kind = classifyImportEntry(this.env, e);
-        if (kind === "ok") {
-          const hash = contentHash(e.content);
-          if (seenHashes.has(hash)) kind = "dup";
-          else if (e.semanticKey && seenSemantic.has(e.semanticKey) && seenSemantic.get(e.semanticKey) !== e.content) kind = "conflict";
-          else {
-            seenHashes.add(hash);
-            if (e.semanticKey) seenSemantic.set(e.semanticKey, e.content);
-          }
-        }
+        const kind = classify(e);
         if (kind === "conflict") {
           conflicts += 1;
           continue;

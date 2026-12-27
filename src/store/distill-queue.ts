@@ -3,12 +3,14 @@
  * dream 只找组、不写归纳；AI 在会话里用 weave_distill 提交，照常过四级把关。
  * 与 的 lifecycle.distill（topic → project 摘要，store/dream-rounds.ts）是两件事。
  */
+import { createHash } from "node:crypto";
 import { tokenize } from "../core/tokenize";
 import type { MemoryEntry } from "../core/types";
 import type { WeaveEnv } from "./db";
 import {
   archiveMemory,
   deleteLink,
+  getDistillGroup,
   getLinks,
   getMemory,
   insertDistillGroup,
@@ -58,6 +60,17 @@ export function isConsolidated(e: Pick<MemoryEntry, "level" | "section" | "conte
   return e.level === "topic" && e.section === "consolidated" && e.content.startsWith(CONSOLIDATED_PREFIX);
 }
 
+function canDistill(e: MemoryEntry, frozen: Set<string>): boolean {
+  return e.status === "active" && (e.level === "topic" || e.level === "fact" || e.level === "project") &&
+    !e.flash && e.promiseState !== "pending" && !e.calendarAnchor && !frozen.has(e.id) &&
+    !(e.level === "project" && e.section === "distilled") &&
+    (e.section !== "consolidated" || isConsolidated(e));
+}
+
+function conflictIds(env: WeaveEnv): Set<string> {
+  return new Set(listConflicts(env, "open").flatMap((c) => c.contenders.map((t) => t.id)));
+}
+
 function jaccard(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   let inter = 0;
@@ -72,9 +85,11 @@ function jaccard(a: Set<string>, b: Set<string>): number {
 export function findDistillGroups(env: WeaveEnv, cfg: GroupDistillConfig, now: number): { created: string[]; expired: number } {
   let expired = 0;
   const open = listDistillGroups(env, "open");
+  const frozen = conflictIds(env);
   const live: DistillGroup[] = [];
   for (const g of open) {
-    if (now - g.createdAt >= cfg.expireDays * DAY_MS) {
+    if (now - g.createdAt >= cfg.expireDays * DAY_MS || !groupMembers(env, g, frozen).length ||
+        (g.reason !== "consolidated" && g.memberIds.length < cfg.groupMin)) {
       setDistillStatus(env, g.id, "expired");
       expired += 1;
     } else live.push(g);
@@ -85,15 +100,14 @@ export function findDistillGroups(env: WeaveEnv, cfg: GroupDistillConfig, now: n
   if (room <= 0) return { created, expired };
 
   const queued = new Set(live.flatMap((g) => g.memberIds));
-  const frozen = new Set<string>();
-  for (const c of listConflicts(env, "open")) for (const t of c.contenders) frozen.add(t.id);
+  // 跳过后在本轮有效期内不重复打扰；不占 open 名额。
+  for (const g of listDistillGroups(env, "skipped")) {
+    if (now - g.createdAt < cfg.expireDays * DAY_MS) for (const id of g.memberIds) queued.add(id);
+  }
   const lastRecall = env.db.prepare("SELECT MAX(ts) AS t FROM recall_log WHERE memory_id = ?");
   const coldMs = cfg.coldDays * DAY_MS;
   const eligible = (e: MemoryEntry): boolean => {
-    if (e.status !== "active") return false;
-    // 排除名单：rules / soul / lesson / user 层不进组；闪光灯、pending 约定、日历锚点、未决冲突永远不进组
-    if (e.level !== "topic" && e.level !== "fact" && e.level !== "project") return false;
-    if (e.flash || e.promiseState === "pending" || e.calendarAnchor || frozen.has(e.id) || queued.has(e.id)) return false;
+    if (!canDistill(e, frozen) || queued.has(e.id)) return false;
     const t = (lastRecall.get(e.id) as { t?: number | null } | undefined)?.t ?? null;
     return now - Math.max(t ?? 0, e.updatedAt) >= coldMs;
   };
@@ -128,6 +142,8 @@ export function findDistillGroups(env: WeaveEnv, cfg: GroupDistillConfig, now: n
     for (const e of list) {
       const s = new Set<string>();
       for (const l of getLinks(env, e.id)) {
+        // 时间、会话、共召回和摘要指针不是语义关系。
+        if (l.kind !== "related" && l.kind !== "topic") continue;
         const o = l.src === e.id ? l.dst : l.src;
         if (o !== e.id && ids.has(o)) s.add(o);
       }
@@ -178,9 +194,18 @@ export function termsBacklogCount(env: WeaveEnv): number {
   return listMemory(env, { status: "active" }).filter((e) => !e.searchTerms || e.searchTerms.length === 0).length;
 }
 
-/** 组成员（仍 active 的）；成员已被改动 / 归档的不算 */
-export function groupMembers(env: WeaveEnv, g: DistillGroup): MemoryEntry[] {
-  return g.memberIds.map((id) => getMemory(env, id)).filter((e): e is MemoryEntry => !!e && e.status === "active");
+/** 整组校验，不能拿残组或已改项目的旧快照归档原文。 */
+export function groupMembers(env: WeaveEnv, g: DistillGroup, frozen = conflictIds(env)): MemoryEntry[] {
+  const members: MemoryEntry[] = [];
+  if (new Set(g.memberIds).size !== g.memberIds.length) return [];
+  for (const id of g.memberIds) {
+    const e = getMemory(env, id);
+    if (!e || !canDistill(e, frozen) || e.updatedAt > g.createdAt) return [];
+    if (members.length && e.project !== members[0].project) return [];
+    if (isConsolidated(e) !== (g.reason === "consolidated" && g.memberIds.length === 1)) return [];
+    members.push(e);
+  }
+  return members;
 }
 
 /** 「不许编新事实」：归纳的分词（二元组 + 英文词）有多少比例在成员正文里出现过 */
@@ -191,7 +216,46 @@ export function coverage(summary: string, members: MemoryEntry[]): number {
   return toks.filter((t) => body.has(t)).length / toks.length;
 }
 
+/** 不能用组内词袋为跨主体拼接背书。高风险分句只接受同一来源的连续原文。 */
+export function consistentSummary(summary: string, members: MemoryEntry[]): boolean {
+  // 数字、时间、否定必须连同前面的主体一起匹配，不按逗号拆开再跨成员拼接。
+  const sentences = (s: string) => s.normalize("NFKC").toLowerCase().split(/[。!?;\n]|(?<!\d)\.|\.(?!\d)/u)
+    .map(x => x.trim().replace(/\s+/g, " ")).filter(Boolean);
+  const originals = members.map(m => isConsolidated(m)
+    ? m.content.split("\n").slice(1).map(s => s.replace(/^- \[[^\]]+\] /, "")).join("\n") : m.content);
+  const sources = originals.flatMap(sentences);
+  const guarded = /\d|[零〇一二两三四五六七八九十百千万亿]+(?:个|次|天|周|月|年|点|元|人|台|倍|小时|分钟|秒)|不|没|无|未|别|禁止|禁用|拒绝|取消|关闭|否认|反对|从未|昨天|今天|明天|后天|昨晚|今晚|明早|上午|下午|晚上|去年|今年|明年|[上下本这](?:周|月|季度|星期)|周[一二三四五六日天]|以前|以后|之前|之后|目前|现在|过去|曾经|将来|\b(?:no|not|never|without|disabled|off|yesterday|today|tomorrow|last|next|before|after|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|n't/u;
+  return sentences(summary).every(part => {
+    if (sources.includes(part)) return true;
+    if (guarded.test(part)) return false;
+    // 省掉否定或时间同样危险；普通改写核对最相似分句的主语起始词。
+    const tokens = new Set(tokenize(part));
+    const ranked = sources.map(text => ({ text, score: jaccard(tokens, new Set(tokenize(text))) }))
+      .sort((a, b) => b.score - a.score);
+    const best = ranked[0];
+    if (!best || !best.score) return false;
+    const subject = (s: string) => s.match(/^(.{1,24}?)(?=负责|使用|喜欢|需要|计划|选择|担任|偏好|支持|购买|采用|允许|参与|管理|拥有|部署|维护|提交|决定|完成|是|在|有|将|:)/u)?.[1]
+      ?? s.match(/^(?:[a-z][\w-]*|[\p{Script=Han}]{1,2})/u)?.[0];
+    return ranked.some(({ text, score }) => score === best.score && !guarded.test(text) &&
+      subject(part) === subject(text));
+  });
+}
+
+/** 仅持久化后像摘要，不在台账复制正文。覆盖同毫秒编辑、边权重和归属变化。 */
+export function groupVersion(env: WeaveEnv, ids: string[]): string {
+  const hash = createHash("sha256");
+  for (const id of ids) {
+    const e = getMemory(env, id);
+    if (!e) throw new Error("missing group member: " + id);
+    const links = getLinks(env, id).map(l => JSON.stringify(l)).sort();
+    hash.update(JSON.stringify([e, links]));
+  }
+  return hash.digest("hex");
+}
+
 export interface DistillUndo {
+  version?: string;
+  originalLinks?: ReturnType<typeof getLinks>;
   summaryId: string;
   /** false = 归纳被近似合并进了已有条目（撤销时不删那条） */
   created?: boolean;
@@ -200,6 +264,8 @@ export interface DistillUndo {
   /** F3：从旧冷合并条目转移过来的 merged 边终点 */
   movedFrom?: string;
   moved?: string[];
+  /** 复用已有摘要时，不能覆盖或撤销它原有的指针。 */
+  retained?: string[];
 }
 
 /**
@@ -207,38 +273,63 @@ export interface DistillUndo {
  * 返回撤销载荷。
  */
 export function landDistill(env: WeaveEnv, summaryId: string, g: DistillGroup, members: MemoryEntry[], actor: string, now: number): DistillUndo {
+  const target = getMemory(env, summaryId);
+  if (g.status !== "open" || !members.length || target?.status !== "active" || target.level !== "topic" ||
+      target.section !== "distilled" || target.project !== members[0].project || g.memberIds.includes(summaryId) ||
+      JSON.stringify(g.memberIds) !== JSON.stringify(members.map(m => m.id))) throw new Error("invalid distill group");
   const undo: DistillUndo = { summaryId, groupId: g.id, memberIds: [] };
+  const existing = new Set(getLinks(env, summaryId).filter(l => l.src === summaryId && l.kind === "merged").map(l => l.dst));
+  const link = (dst: string, weight: number) => {
+    if (existing.has(dst)) (undo.retained ??= []).push(dst);
+    else insertLink(env, { src: summaryId, dst, kind: "merged", weight, createdAt: now });
+  };
   for (const m of members) {
     if (m.id === summaryId) continue;
     if (isConsolidated(m)) {
       const moved: string[] = [];
       for (const l of getLinks(env, m.id)) {
         if (l.kind !== "merged" || l.src !== m.id) continue;
+        (undo.originalLinks ??= []).push(l);
         deleteLink(env, m.id, l.dst, "merged");
-        insertLink(env, { src: summaryId, dst: l.dst, kind: "merged", weight: l.weight, createdAt: now });
+        link(l.dst, l.weight);
         moved.push(l.dst);
       }
       undo.movedFrom = m.id;
       undo.moved = moved;
     }
-    insertLink(env, { src: summaryId, dst: m.id, kind: "merged", weight: 1, createdAt: now });
+    link(m.id, 1);
     archiveMemory(env, m.id, actor);
     undo.memberIds.push(m.id);
   }
   setDistillStatus(env, g.id, "done");
+  undo.version = groupVersion(env, [summaryId, ...undo.memberIds, ...(undo.moved ?? [])]);
+  if (getDistillGroup(env, g.id)?.status !== "done" || !matchesGroup(env, summaryId, undo)) throw new Error("incomplete distill");
   return undo;
 }
 
 /** 撤销：成员恢复 active、删掉新条目与边、边转回旧冷合并条目、组回到 open */
-export function undoDistill(env: WeaveEnv, u: DistillUndo, actor: string): void {
+export function matchesGroup(env: WeaveEnv, target: string, u: Pick<DistillUndo, "summaryId" | "memberIds" | "version" | "moved">): boolean {
+  if (!u.version || target !== u.summaryId || !Array.isArray(u.memberIds) || !u.memberIds.length) return false;
+  const summary = getMemory(env, target);
+  if (summary?.status !== "active" || summary.level !== "topic") return false;
+  const ids = [target, ...u.memberIds, ...(u.moved ?? [])];
+  const owned = new Set(getLinks(env, target).filter(l => l.src === target && l.kind === "merged").map(l => l.dst));
+  return new Set(ids).size === ids.length && ids.slice(1).every(id => owned.has(id) && getMemory(env, id)?.status === "archived") &&
+    u.version === groupVersion(env, ids);
+}
+
+export function undoDistill(env: WeaveEnv, u: DistillUndo, actor: string): boolean {
+  const g = getDistillGroup(env, u.groupId);
+  if (g?.status !== "done" || JSON.stringify(g.memberIds) !== JSON.stringify(u.memberIds) ||
+      !matchesGroup(env, u.summaryId, u)) return false;
   for (const mid of u.memberIds) {
-    deleteLink(env, u.summaryId, mid, "merged");
+    if (!u.retained?.includes(mid)) deleteLink(env, u.summaryId, mid, "merged");
     restoreMemory(env, mid, actor);
   }
   if (u.movedFrom) {
     for (const dst of u.moved ?? []) {
-      deleteLink(env, u.summaryId, dst, "merged");
-      insertLink(env, { src: u.movedFrom, dst, kind: "merged", weight: 1, createdAt: Date.now() });
+      if (!u.retained?.includes(dst)) deleteLink(env, u.summaryId, dst, "merged");
+      insertLink(env, u.originalLinks!.find(l => l.src === u.movedFrom && l.dst === dst)!);
     }
   }
   // 归纳是新写的条目才删；被近似合并进已有条目时，已有条目保留（合并本身由把关台账另行撤销）
@@ -247,5 +338,7 @@ export function undoDistill(env: WeaveEnv, u: DistillUndo, actor: string): void 
     const e = getMemory(env, u.summaryId);
     if (e) env.db.prepare("DELETE FROM " + e.level + " WHERE id = ?").run(u.summaryId);
   }
-  setDistillStatus(env, u.groupId, "open");
+  // restoreMemory 会更新 updated_at；重新开放的组从恢复时起重新计时。
+  env.db.prepare("UPDATE distill_queue SET status = 'open', created_at = ? WHERE id = ?").run(Date.now(), u.groupId);
+  return true;
 }

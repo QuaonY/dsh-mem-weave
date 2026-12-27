@@ -1,239 +1,79 @@
-/**
- * 记忆冲突检测器
- * 检测记忆之间的时间、事实、观点矛盾
- */
-
 import type { MemoryEntry } from "../core/types";
 import { buildCandidatePairs } from "./candidates";
 import { jaccard, tokenSet } from "./tokens";
 import type { ConflictType, MemoryConflict, ConflictResolution } from "./types";
 
-/** 冲突检测器 */
+// 每组只比较同一属性。负向短语必须先整体匹配，避免把“不喜欢”同时当成“喜欢”。
+const opposites: [RegExp, RegExp, ConflictType?][] = [
+  [/喜欢|热爱|偏好/, /不太喜欢|不喜欢|讨厌|不爱|厌恶/],
+  [/是|确实|肯定/, /不是|并非|否定/],
+  [/可以|能|会/, /不能|不可以|不会/],
+  [/有/, /没有|无/],
+  [/支持|赞成/, /反对|不支持/],
+  [/允许|同意/, /禁止|拒绝|不允许|不同意/],
+  [/很好|很棒|不错|优秀|棒|好/, /不好|很糟糕|糟糕|很差|不行/],
+  [/启用|开启|打开/, /不启用|不开启|关闭|禁用/],
+  [/通过|成功|完成/, /不通过|失败|未完成/],
+  [/满意/, /不满意/, "opinion"],
+  [/好用/, /难用/, "opinion"],
+  [/舒服/, /别扭/, "opinion"],
+  [/方便/, /麻烦/, "opinion"],
+];
+const timeGroups = [
+  /上午|早上|早晨|清晨|下午|傍晚|晚上|夜间/,
+  /今天|昨天|前天|明天|后天/,
+  /[本上下]周/, /[本上下]月/, /[今去明]年/,
+  /(?:周|星期)[一二三四五六日天]|monday|tuesday|wednesday|thursday|friday|saturday|sunday/,
+];
+
+// 只允许一个谓词或时间槽不同，其余主语、对象、限定语必须一致。
+function sameFrame(a: string, b: string, x: RegExpExecArray, y: RegExpExecArray): boolean {
+  const prefix = a.slice(0, x.index);
+  const suffix = a.slice(x.index + x[0].length).replace(/^了|了$/g, "");
+  return !!(prefix || suffix) && prefix === b.slice(0, y.index) &&
+    suffix === b.slice(y.index + y[0].length).replace(/^了|了$/g, "");
+}
+
 export class ConflictDetector {
-  /**
-   * 检测两条记忆是否冲突
-   */
-  detectConflict(
-    a: MemoryEntry,
-    b: MemoryEntry,
-    threshold: number = 0.85,
-  ): MemoryConflict | null {
-    // 如果记忆相同，不是冲突
-    if (a.id === b.id) return null;
+  detectConflict(a: MemoryEntry, b: MemoryEntry, threshold = 0.85): MemoryConflict | null {
+    // 允许跨层核对同一事实；不同项目、分区或显式属性不得互相否定。
+    if (a.id === b.id || (a.project ?? null) !== (b.project ?? null) ||
+        (a.section ?? null) !== (b.section ?? null) || (a.semanticKey ?? null) !== (b.semanticKey ?? null)) return null;
+    const normalize = (s: string) => s.toLowerCase().trim().replace(/[。！!]+$/, "");
+    const left = normalize(a.content);
+    const right = normalize(b.content);
+    const confidence = 0.85;
+    if (left === right || threshold > confidence || jaccard(tokenSet(a.content), tokenSet(b.content)) < 0.5) return null;
+    if ([left, right].some(s => /可能|也许|或许|不确定|[?？]/.test(s))) return null;
 
-    // 如果有情绪价，优先检测观点冲突（避免被事实冲突模式覆盖）
-    if ((a.valence !== undefined || b.valence !== undefined)) {
-      const opinionConflict = this.detectOpinionConflict(a, b, threshold);
-      if (opinionConflict && opinionConflict.confidence >= threshold) {
-        return opinionConflict;
+    // createdAt / validFrom 是记录元数据，不代表事件时间。
+    for (const pattern of timeGroups) {
+      const x = pattern.exec(left);
+      const y = pattern.exec(right);
+      if (!x || !y || !sameFrame(left, right, x, y)) continue;
+      const canonical = (s: string) => s.replace(/早上|早晨|清晨/, "上午").replace(/夜间|傍晚/, "晚上")
+        .replace("星期", "周").replace("周天", "周日");
+      if (canonical(x[0]) !== canonical(y[0])) {
+        return this.createConflict(a, b, "time", confidence, "Different time references for the same event");
       }
     }
 
-    // 检测时间冲突
-    const timeConflict = this.detectTimeConflict(a, b);
-    if (timeConflict && timeConflict.confidence >= threshold) {
-      return timeConflict;
+    for (const [positive, negative, type] of opposites) {
+      const negA = negative.exec(left);
+      const negB = negative.exec(right);
+      if (!!negA === !!negB) continue;
+      const x = negA ?? positive.exec(left);
+      const y = negB ?? positive.exec(right);
+      if (!x || !y || !sameFrame(left, right, x, y)) continue;
+      // 情绪只用于区分观点与事实，不能单凭正负分数推断矛盾。
+      const va = a.valence ?? 0;
+      const vb = b.valence ?? 0;
+      const opinion = type === "opinion" || (va >= 0.3 && vb <= -0.3) || (va <= -0.3 && vb >= 0.3);
+      return this.createConflict(a, b, opinion ? "opinion" : "fact", confidence, "Opposite statements about the same subject");
     }
-
-    // 检测事实冲突
-    const factConflict = this.detectFactConflict(a, b, threshold);
-    if (factConflict && factConflict.confidence >= threshold) {
-      return factConflict;
-    }
-
-    // 最后检测观点冲突
-    const opinionConflict = this.detectOpinionConflict(a, b, threshold);
-    if (opinionConflict && opinionConflict.confidence >= threshold) {
-      return opinionConflict;
-    }
-
     return null;
   }
 
-  /**
-   * 检测时间冲突
-   * 例如：同一事件的不同时间记录
-   */
-  private detectTimeConflict(a: MemoryEntry, b: MemoryEntry): MemoryConflict | null {
-    // 检测是否谈论同一事件
-    const similarity = this.contentSimilarity(a.content, b.content);
-    if (similarity < 0.5) return null; // 不是同一事件
-
-    // 检测文本中的时间词汇冲突
-    const timePatterns = [
-      { a: /上午|早上|早晨|清晨/, b: /下午|傍晚|晚上|夜间/ },
-      { a: /今天|当天/, b: /昨天|前天|明天|后天/ },
-      { a: /本周/, b: /上周|下周/ },
-      { a: /本月/, b: /上月|下月/ },
-      { a: /今年/, b: /去年|明年/ },
-      { a: /周一|星期一|Monday/, b: /周二|星期二|Tuesday|周三|星期三|Wednesday|周四|星期四|Thursday|周五|星期五|Friday|周六|星期六|Saturday|周日|星期日|Sunday/ },
-    ];
-
-    for (const pattern of timePatterns) {
-      const aHasTime = pattern.a.test(a.content);
-      const bHasTime = pattern.b.test(b.content);
-      
-      if (aHasTime && bHasTime && similarity > 0.5) {
-        return this.createConflict(a, b, "time", 0.85, "Different time references for similar events");
-      }
-    }
-
-    // 检查时间戳矛盾
-    const hasTimeA = a.validFrom || a.createdAt;
-    const hasTimeB = b.validFrom || b.createdAt;
-    
-    if (!hasTimeA || !hasTimeB) return null;
-
-    // 如果时间差异显著（超过7天），可能是时间冲突
-    const timeDiff = Math.abs(hasTimeA - hasTimeB);
-    const sevenDays = 7 * 24 * 60 * 60 * 1000;
-    
-    if (timeDiff > sevenDays && similarity > 0.6) {
-      return this.createConflict(a, b, "time", 0.90, "Different timestamps for similar events");
-    }
-
-    return null;
-  }
-
-  /**
-   * 检测事实冲突
-   * 例如：相互矛盾的陈述
-   */
-  private detectFactConflict(
-    a: MemoryEntry,
-    b: MemoryEntry,
-    threshold: number,
-  ): MemoryConflict | null {
-    // 检测否定词和矛盾模式
-    const aNormalized = a.content.toLowerCase();
-    const bNormalized = b.content.toLowerCase();
-
-    // 相似度高但包含否定词
-    const similarity = this.contentSimilarity(a.content, b.content);
-    if (similarity < 0.5) return null;
-
-    const negationPatterns = [
-      { positive: /喜欢|热爱|偏好/, negative: /不喜欢|讨厌|不爱/ },
-      { positive: /是|确实|肯定/, negative: /不是|并非|否定/ },
-      { positive: /能|可以|会/, negative: /不能|不可以|不会/ },
-      { positive: /有/, negative: /没有|无/ },
-      { positive: /支持|赞成/, negative: /反对|不支持/ },
-      { positive: /允许|同意/, negative: /禁止|拒绝/ },
-      { positive: /好|棒|优秀|很好|不错/, negative: /不好|糟糕|很差|不行/ },
-      { positive: /启用|开启|打开/, negative: /不启用|不开启|关闭|禁用/ },
-      { positive: /通过|成功|完成/, negative: /不通过|失败|未完成/ },
-    ];
-
-    for (const pattern of negationPatterns) {
-      const aPositive = pattern.positive.test(aNormalized);
-      const aNegative = pattern.negative.test(aNormalized);
-      const bPositive = pattern.positive.test(bNormalized);
-      const bNegative = pattern.negative.test(bNormalized);
-
-      // A 是肯定，B 是否定 (或相反)
-      if ((aPositive && bNegative) || (aNegative && bPositive)) {
-        return this.createConflict(
-          a,
-          b,
-          "fact",
-          0.85,
-          "Contradictory statements detected",
-        );
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * 检测观点冲突
-   * 例如：态度或偏好改变
-   */
-  private detectOpinionConflict(
-    a: MemoryEntry,
-    b: MemoryEntry,
-    threshold: number,
-  ): MemoryConflict | null {
-    const similarity = this.contentSimilarity(a.content, b.content);
-    if (similarity < 0.5) return null;
-
-    // 检测情绪价反转
-    if (a.valence !== undefined && a.valence !== null && b.valence !== undefined && b.valence !== null) {
-      // 情绪价相反（一个积极，一个消极）
-      if ((a.valence > 0.3 && b.valence < -0.3) || (a.valence < -0.3 && b.valence > 0.3)) {
-        return this.createConflict(
-          a,
-          b,
-          "opinion",
-          0.85,
-          "Opposite emotional valence for similar content",
-        );
-      }
-    }
-
-    // 检测正反评价词汇对比
-    const positiveWords = /很好|不错|优秀|棒|喜欢|满意|赞|好用|舒服|方便/;
-    const negativeWords = /不好|很差|糟糕|讨厌|不满意|差|难用|别扭|麻烦/;
-    
-    const aPositive = positiveWords.test(a.content);
-    const aNegative = negativeWords.test(a.content);
-    const bPositive = positiveWords.test(b.content);
-    const bNegative = negativeWords.test(b.content);
-    
-    // 注意：如果一个既有正面词又有负面词（如"不好"包含"好"），优先看负面词
-    // 因此需要先检查负面词，或者使用更精确的模式
-    if (similarity > 0.5) {
-      if ((aPositive && !aNegative && bNegative) || (aNegative && bPositive && !bNegative)) {
-        return this.createConflict(
-          a,
-          b,
-          "opinion",
-          0.85,
-          "Opposite opinions on similar topic",
-        );
-      }
-    }
-
-    // 检测偏好词汇矛盾
-    const preferencePatterns = [
-      /喜欢|热爱|偏爱|倾向/,
-      /讨厌|不喜欢|厌恶/,
-      /认为|觉得|以为/,
-      /希望|期待|想要/,
-    ];
-
-    let aHasOpinion = false;
-    let bHasOpinion = false;
-    for (const pattern of preferencePatterns) {
-      if (pattern.test(a.content)) aHasOpinion = true;
-      if (pattern.test(b.content)) bHasOpinion = true;
-    }
-
-    if (aHasOpinion && bHasOpinion && similarity > 0.5) {
-      // 有类似主题的不同观点，可能是观点改变
-      return this.createConflict(
-        a,
-        b,
-        "opinion",
-        0.85,
-        "Different opinions on similar topic",
-      );
-    }
-
-    return null;
-  }
-
-  /**
-   * 计算内容相似度（简单版：基于词汇重叠）
-   * 分词与相似度口径抽到 `tokens.ts`，与候选对生成共用同一套 token。
-   */
-  private contentSimilarity(a: string, b: string): number {
-    return jaccard(tokenSet(a), tokenSet(b));
-  }
-
-  /**
-   * 创建冲突记录
-   */
   private createConflict(
     a: MemoryEntry,
     b: MemoryEntry,
@@ -241,28 +81,14 @@ export class ConflictDetector {
     confidence: number,
     reason: string,
   ): MemoryConflict {
-    // 建议解决方案：基于时间和置信度
-    let suggested: ConflictResolution = "keep_b"; // 默认保留较新的
-
-    if (a.createdAt && b.createdAt) {
-      // 保留较新的记忆
-      suggested = a.createdAt > b.createdAt ? "keep_a" : "keep_b";
+    let suggested: ConflictResolution = "keep_b";
+    if (a.createdAt && b.createdAt) suggested = a.createdAt > b.createdAt ? "keep_a" : "keep_b";
+    if (a.confidence && b.confidence && Math.abs(a.confidence - b.confidence) > 0.3) {
+      suggested = a.confidence > b.confidence ? "keep_a" : "keep_b";
     }
-
-    if (a.confidence && b.confidence) {
-      // 如果置信度差异显著，保留置信度高的
-      if (Math.abs(a.confidence - b.confidence) > 0.3) {
-        suggested = a.confidence > b.confidence ? "keep_a" : "keep_b";
-      }
-    }
-
-    // 观点冲突建议标记为补充（态度可能随时间改变）
-    if (type === "opinion") {
-      suggested = "complement";
-    }
-
+    if (type === "opinion") suggested = "complement";
     return {
-      id: 0, // 数据库会分配
+      id: 0,
       memory_id_a: a.id,
       memory_id_b: b.id,
       level_a: a.level,
@@ -276,13 +102,7 @@ export class ConflictDetector {
     };
   }
 
-  /**
-   * 批量检测冲突
-   * 先用前缀过滤生成候选对（默认精确、不丢 true conflict），再对候选对做精确判定。
-   * 输出顺序与旧的两两穷举一致：按下标升序、再按下标升序。
-   * @param options.maxCandidatesPerDoc 每篇文档最多保留的候选邻居数；
-   *        0 / 不传为精确模式。超大库可用它给倒排探测兜底。
-   */
+  /** 前缀过滤仅生成 Jaccard ≥ 0.5 的候选对，再按原始下标顺序核对。 */
   detectConflicts(
     memories: MemoryEntry[],
     threshold: number = 0.85,
@@ -292,15 +112,11 @@ export class ConflictDetector {
       memories.map((m) => ({ id: m.id, content: m.content })),
       { maxCandidatesPerDoc: options.maxCandidatesPerDoc },
     );
-
     const conflicts: MemoryConflict[] = [];
     for (const [i, j] of pairs) {
       const conflict = this.detectConflict(memories[i], memories[j], threshold);
-      if (conflict) {
-        conflicts.push(conflict);
-      }
+      if (conflict) conflicts.push(conflict);
     }
-
     return conflicts;
   }
 }

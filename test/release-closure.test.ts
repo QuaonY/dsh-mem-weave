@@ -22,7 +22,7 @@ async function fresh() {
 
 async function makeConflict(service: Awaited<ReturnType<typeof fresh>>["service"]) {
   const a = await service.remember({ level: "project", content: "发布只走本地脚本打包", semanticKey: "k.ship" }, "human");
-  const b = await service.remember({ level: "project", content: "发布改走 CI 流水线", semanticKey: "k.ship" }, "human");
+  const b = await service.remember({ level: "project", content: "发布改走 CI 流水线", semanticKey: "k.ship", requireConfirmFor: ["project"] }, "human");
   expect(a.ok).toBe(true);
   expect(b.code).toBe("E_CONFLICT");
   const conflict = service.listConflicts("open")[0];

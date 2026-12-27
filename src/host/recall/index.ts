@@ -96,7 +96,7 @@ function loadRecallCandidates(env: WeaveEnv, query: string, o: RecallCandidateOp
     if (seen.has(e.id)) return;
     if (o.frozen.has(e.id)) return;
     if (e.validTo !== null && e.validTo !== undefined && e.validTo <= o.now) return;
-    if (o.project !== undefined && o.project !== null && e.project !== o.project) return;
+    if (o.project !== undefined && o.project !== null && (e.project ?? "") !== o.project) return;
     seen.add(e.id);
     out.push(e);
   };
@@ -177,7 +177,7 @@ export function recallEntries(
   const acceptCandidate = (e: MemoryEntry): boolean =>
     !frozen.has(e.id) &&
     !(e.validTo !== null && e.validTo !== undefined && e.validTo <= now) &&
-    !(opts?.project !== undefined && opts.project !== null && e.project !== opts.project);
+    !(opts?.project !== undefined && opts.project !== null && (e.project ?? "") !== opts.project);
   const entries = loadRecallCandidates(env, query, {
     project: opts?.project,
     aliasGroups: opts?.aliasGroups,
@@ -275,6 +275,15 @@ export function recallEntries(
   const recent = rum.enabled
     ? recentRecallCounts(env, [...fused.keys()], rum.windowHours * 3600000, now)
     : new Map<string, number>();
+  // 同时指定多个关键词时，近期读过不应让精确目标输给只匹配一项的条目。
+  if (recent.size && new Set(qTokens).size >= 2) {
+    for (const id of recent.keys()) {
+      const entry = entryMap.get(id);
+      if (!entry) continue;
+      const tokens = new Set(tokenize(entry.content));
+      if (qTokens.every(token => tokens.has(token))) recent.delete(id);
+    }
+  }
   const scored = finalizeRanking(fused, entryMap, now, opts?.halfLife ?? DEFAULT_HALF_LIFE_DAYS, {
     decayFloor: opts?.decayFloor,
     recentRecalls: recent,
@@ -392,7 +401,7 @@ export async function recallEntriesAsync(
   const acceptCandidate = (e: MemoryEntry): boolean =>
     !frozen.has(e.id) &&
     !(e.validTo !== null && e.validTo !== undefined && e.validTo <= now) &&
-    !(opts?.project !== undefined && opts.project !== null && e.project !== opts.project);
+    !(opts?.project !== undefined && opts.project !== null && (e.project ?? "") !== opts.project);
   const entries = loadRecallCandidates(env, query, {
     project: opts?.project,
     aliasGroups: opts?.aliasGroups,
@@ -510,6 +519,15 @@ export async function recallEntriesAsync(
   const recent = rum.enabled
     ? recentRecallCounts(env, [...fused.keys()], rum.windowHours * 3600000, now)
     : new Map<string, number>();
+  // 同时指定多个关键词时，近期读过不应让精确目标输给只匹配一项的条目。
+  if (recent.size && new Set(qTokens).size >= 2) {
+    for (const id of recent.keys()) {
+      const entry = entryMap.get(id);
+      if (!entry) continue;
+      const tokens = new Set(tokenize(entry.content));
+      if (qTokens.every(token => tokens.has(token))) recent.delete(id);
+    }
+  }
   const scored = finalizeRanking(fused, entryMap, now, opts?.halfLife ?? DEFAULT_HALF_LIFE_DAYS, {
     decayFloor: opts?.decayFloor,
     recentRecalls: recent,

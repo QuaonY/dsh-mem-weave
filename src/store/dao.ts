@@ -23,7 +23,7 @@ import {
   type Verdict,
 } from "../core/types";
 import type { WeaveEnv } from "./db";
-import { LAYER_TABLES } from "./schema";
+import { HASH_SCOPE, LAYER_TABLES } from "./schema";
 import { syncMemoryToFTS, deleteMemoryFromFTS } from "./fts";
 import { enqueueEmbedding, deleteEmbedding } from "./vector";
 
@@ -51,12 +51,14 @@ export interface CandidateRow {
   /** persona：拟晋升人格契约的候选，不落七层表 */
   level: Level | "persona";
   project: string | null;
+  section?: string | null;
   content: string;
   keywords: string[];
   importance: number;
   semanticKey: string | null;
   evidence: Evidence[];
   tier: Tier;
+  validTo?: number | null;
   verdict: Verdict;
   risk: string | null;
   reason: string | null;
@@ -362,15 +364,60 @@ export function setBoost(env: WeaveEnv, level: Level, id: string, boost: number)
   env.db.prepare("UPDATE " + tableOf(level) + " SET boost = ? WHERE id = ?").run(Math.max(0, Math.min(3, Math.round(boost))), id);
 }
 
-function allEntries(env: WeaveEnv): MemoryEntry[] {
-  const out: MemoryEntry[] = [];
+function* memoryVersions(env: WeaveEnv) {
   for (const level of LEVELS) {
-    const rows = env.db
-      .prepare("SELECT " + ENTRY_COLS + " FROM " + tableOf(level) + " ORDER BY updated_at DESC, id ASC")
-      .all() as Row[];
-    for (const r of rows) out.push(rowToEntry(level, r));
+    const stmt = env.db.prepare("SELECT id, updated_at FROM " + tableOf(level));
+    for (const row of stmt.iterate()) yield { level, id: String(row.id), updatedAt: Number(row.updated_at) };
   }
-  return out;
+}
+
+// 每个 id 只保留最后一次变更（含无正文墓碑），跨连接生效，随事务回滚。
+// 不追踪访问计数、检索词等后台维护写入，避免召回本身制造下一轮 delta。
+const tracked = new WeakSet<WeaveEnv["db"]>();
+function ensureDeltaIndex(env: WeaveEnv): void {
+  const db = env.db;
+  if (tracked.has(db)) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS mw_delta (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, level TEXT NOT NULL,
+    project TEXT, born INTEGER NOT NULL, removed INTEGER NOT NULL
+  )`);
+  for (const level of LEVELS) {
+    const table = tableOf(level);
+    for (const op of ["INSERT", "UPDATE", "DELETE"]) {
+      const row = op === "DELETE" ? "OLD" : "NEW";
+      const when = op === "UPDATE" ? " WHEN OLD.updated_at IS NOT NEW.updated_at OR OLD.content IS NOT NEW.content OR OLD.status IS NOT NEW.status OR OLD.project IS NOT NEW.project OR OLD.promise_state IS NOT NEW.promise_state OR OLD.due_at IS NOT NEW.due_at" : "";
+      // UPSERT 使用新分配的序号，保留首次插入水位。
+      db.exec(`CREATE TRIGGER IF NOT EXISTS mw_delta_${table}_${op} AFTER ${op} ON ${table}${when} BEGIN
+        INSERT INTO mw_delta(id,level,project,born,removed)
+        VALUES(${row}.id,'${level}',${row}.project,0,${Number(op === "DELETE")})
+        ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,level=excluded.level,
+          project=excluded.project,removed=excluded.removed;
+        ${op === "INSERT" ? `UPDATE mw_delta SET born=seq WHERE id=NEW.id;` : ""}
+      END`);
+    }
+  }
+  tracked.add(db);
+}
+
+class TurnCursor extends Map<string, number> {
+  constructor(readonly db: WeaveEnv["db"], readonly seq: number) { super(); }
+}
+
+/** 宿主在装配前截取高水位；异步召回期间的写入不能被跳过。 */
+export function turnBaseline(env: WeaveEnv): Map<string, number> {
+  if (env.readonly) return memoryBaseline(env);
+  ensureDeltaIndex(env);
+  const row = env.db.prepare("SELECT max(seq) AS seq FROM mw_delta").get();
+  return new TurnCursor(env.db, Number(row?.seq ?? 0));
+}
+
+const baselineSeq = new WeakMap<Map<string, number>, TurnCursor>();
+/** 直接 API 仍返回可读的 id → updatedAt；宿主不走这条全量路径。 */
+export function memoryBaseline(env: WeaveEnv): Map<string, number> {
+  const versions = new Map<string, number>();
+  if (!env.readonly) baselineSeq.set(versions, turnBaseline(env) as TurnCursor);
+  for (const row of memoryVersions(env)) versions.set(row.id, row.updatedAt);
+  return versions;
 }
 
 // ---------- 人格 ----------
@@ -547,6 +594,8 @@ export function listMemory(
     ids?: string[];
     /** 只取有日历锚点的条目（召回前置候选补全用） */
     anchored?: boolean;
+    coreOnly?: boolean;
+    pendingPromise?: boolean;
   },
 ): MemoryEntry[] {
   if (f.ids && f.ids.length === 0) return [];
@@ -562,6 +611,8 @@ export function listMemory(
       where.push("status = ?");
       params.push(f.status);
     }
+    if (f.coreOnly) where.push("tier = 'core'");
+    if (f.pendingPromise) where.push("promise_state = 'pending' AND due_at > 0");
     if (f.anchored) {
       where.push("calendar_anchor IS NOT NULL");
     }
@@ -721,7 +772,21 @@ export function bumpAccess(env: WeaveEnv, ids: string[]): void {
   }
 }
 
-export function findActiveByHash(env: WeaveEnv, hash: string): MemoryEntry | null {
+type MemoryScope = Pick<MemoryEntry, "level"> & Partial<Pick<MemoryEntry, "project" | "section" | "semanticKey">>;
+const scopeWhere = HASH_SCOPE.map(expr => `${expr} = ?`).join(" AND ");
+
+/** 包括归档与 stale，仅在本次写入的唯一索引范围内找占位行。 */
+export function findScopedByHash(env: WeaveEnv, hash: string, scope: MemoryScope): MemoryEntry | null {
+  const row = env.db.prepare(`SELECT ${ENTRY_COLS} FROM ${tableOf(scope.level)} WHERE hash = ? AND ${scopeWhere}`)
+    .get(hash, scope.project?.trim() || "", scope.section?.trim() || "", scope.semanticKey?.trim() || "") as Row | undefined;
+  return row ? rowToEntry(scope.level, row) : null;
+}
+
+export function findActiveByHash(env: WeaveEnv, hash: string, scope?: MemoryScope): MemoryEntry | null {
+  if (scope) {
+    const match = findScopedByHash(env, hash, scope);
+    return match?.status === "active" ? match : null;
+  }
   for (const level of LEVELS) {
     const r = env.db
       .prepare(
@@ -742,7 +807,12 @@ export function listRecentByLevel(env: WeaveEnv, level: Level, limit: number): M
   return rows.map((r) => rowToEntry(level, r));
 }
 
-export function findConflictingSemanticKey(env: WeaveEnv, semanticKey: string): MemoryEntry[] {
+export function findConflictingSemanticKey(env: WeaveEnv, semanticKey: string, scope?: MemoryScope): MemoryEntry[] {
+  if (scope) {
+    const rows = env.db.prepare(`SELECT ${ENTRY_COLS} FROM ${tableOf(scope.level)} WHERE status = 'active' AND semantic_key IS NOT NULL AND ${scopeWhere}`)
+      .all(scope.project?.trim() || "", scope.section?.trim() || "", semanticKey.trim()) as Row[];
+    return rows.map(row => rowToEntry(scope.level, row));
+  }
   const out: MemoryEntry[] = [];
   for (const level of LEVELS) {
     const rows = env.db
@@ -763,12 +833,14 @@ function rowToCandidate(r: Row): CandidateRow {
     id: S(r.id),
     level: (SN(r.level) ?? "fact") as Level | "persona",
     project: SN(r.project),
+    section: SN(r.section),
     content: S(r.content),
     keywords: jarr(r.keywords).map((x) => String(x)),
     importance: N(r.importance),
     semanticKey: SN(r.semantic_key),
     evidence: jarr(r.evidence) as Evidence[],
     tier: (SN(r.tier) ?? "hot") as Tier,
+    validTo: NN(r.valid_to),
     verdict: (SN(r.verdict) ?? "pending") as Verdict,
     risk: SN(r.risk),
     reason: SN(r.reason),
@@ -780,6 +852,16 @@ function rowToCandidate(r: Row): CandidateRow {
   };
 }
 
+// 只静默普通补充，不替用户裁决，不影响契约、严格模式或约定等人工任务。
+export function revisionReminderExpired(env: WeaveEnv, c: CandidateRow, now = Date.now()): boolean {
+  if (c.verdict !== "pending" || !c.mergedInto || !c.patch || c.level === "rules" || c.level === "soul" ||
+      (c.reason !== "revise-need-human" && c.reason !== "merge-with-new-info")) return false;
+  const target = getMemory(env, c.mergedInto);
+  return !target || target.status !== "active" || (target.validTo != null && target.validTo <= now) ||
+    (c.patch.updatedAt !== undefined ? target.updatedAt !== c.patch.updatedAt : target.updatedAt > c.createdAt) ||
+    (!!c.patch.hash && contentHash(target.content) !== c.patch.hash) || now - c.createdAt >= 30 * 86400000;
+}
+
 export function listCandidates(env: WeaveEnv, verdict?: Verdict): CandidateRow[] {
   const rows = (
     verdict
@@ -788,7 +870,8 @@ export function listCandidates(env: WeaveEnv, verdict?: Verdict): CandidateRow[]
           .all(verdict)
       : env.db.prepare("SELECT * FROM candidates ORDER BY created_at DESC, id ASC").all()
   ) as Row[];
-  return rows.map(rowToCandidate);
+  const candidates = rows.map(rowToCandidate);
+  return verdict === "pending" ? candidates.filter(c => !revisionReminderExpired(env, c)) : candidates;
 }
 
 export function getCandidate(env: WeaveEnv, id: string): CandidateRow | null {
@@ -796,17 +879,47 @@ export function getCandidate(env: WeaveEnv, id: string): CandidateRow | null {
   return r ? rowToCandidate(r) : null;
 }
 
+// 按目标版本、作用域和实际补丁复用待审提案，重试不刷新提醒时间。
+export function existingRevision(env: WeaveEnv, c: CandidateRow): string | undefined {
+  if (!c.mergedInto || !c.patch || c.verdict !== "pending" ||
+      (c.reason !== "revise-need-human" && c.reason !== "merge-with-new-info")) return;
+  const rows = env.db.prepare(`SELECT * FROM candidates WHERE verdict='pending' AND id<>?
+    AND level=? AND project IS ? AND section IS ? AND semantic_key IS ? AND merged_into=? AND content=?
+    AND reason IN ('revise-need-human','merge-with-new-info') ORDER BY created_at, id`)
+    .all(c.id, c.level, c.project, c.section ?? null, c.semanticKey, c.mergedInto, c.content) as Row[];
+  const canonical = (patch: Partial<MemoryEntry>) => JSON.stringify(Object.entries(patch).sort(([a], [b]) => a.localeCompare(b)));
+  const proposal = canonical(c.patch);
+  for (const row of rows) {
+    const prior = rowToCandidate(row);
+    if (!prior.patch || canonical(prior.patch) !== proposal) continue;
+    return prior.id;
+  }
+}
+
+export function coalesceRevision(env: WeaveEnv, c: CandidateRow): string {
+  const prior = existingRevision(env, c);
+  if (!prior) return c.id;
+  if (!env.db.prepare("DELETE FROM candidates WHERE id=? AND verdict='pending'").run(c.id).changes) throw new Error("candidate dedupe failed");
+  return prior;
+}
+
 export function insertCandidate(env: WeaveEnv, c: CandidateRow): void {
+  if (c.mergedInto && c.patch && c.patch.updatedAt === undefined &&
+      (c.reason === "revise-need-human" || c.reason === "merge-with-new-info")) {
+    const target = getMemory(env, c.mergedInto);
+    if (target) c.patch = { ...c.patch, updatedAt: target.updatedAt, hash: contentHash(target.content) };
+  }
   env.db
     .prepare(
-      "INSERT INTO candidates (id, level, project, content, keywords, importance, semantic_key," +
-        " evidence, tier, verdict, risk, reason, merged_into, created_at, decided_at, decided_by, patch)" +
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO candidates (id, level, project, section, content, keywords, importance, semantic_key," +
+        " evidence, tier, verdict, risk, reason, merged_into, created_at, decided_at, decided_by, patch, valid_to)" +
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .run(
       c.id,
       c.level,
       c.project,
+      c.section ?? null,
       c.content,
       JSON.stringify(c.keywords ?? []),
       c.importance,
@@ -821,6 +934,7 @@ export function insertCandidate(env: WeaveEnv, c: CandidateRow): void {
       c.decidedAt,
       c.decidedBy,
       c.patch ? JSON.stringify(c.patch) : null,
+      c.validTo ?? null,
     );
 }
 
@@ -833,11 +947,12 @@ export function decideCandidate(
 ): { ok: boolean; code?: ErrCode } {
   const row = env.db.prepare("SELECT * FROM candidates WHERE id = ?").get(id) as Row | undefined;
   if (!row) return { ok: false, code: "E_VALID" };
-  env.db
+  const result = env.db
     .prepare(
-      "UPDATE candidates SET verdict = ?, decided_at = ?, decided_by = ?, merged_into = ? WHERE id = ?",
+      "UPDATE candidates SET verdict = ?, decided_at = ?, decided_by = ?, merged_into = ? WHERE id = ? AND verdict = ?",
     )
-    .run(verdict, Date.now(), actor, targetId ?? SN(row.merged_into), id);
+    .run(verdict, Date.now(), actor, targetId ?? SN(row.merged_into), id, S(row.verdict));
+  if (!result.changes) return { ok: false, code: "E_CAS" };
   addAudit(env, {
     actor,
     action: "candidate.decide",
@@ -1182,13 +1297,42 @@ export function computeDelta(
   baseline: Map<string, number>,
 ): DeltaChange[] {
   const out: DeltaChange[] = [];
-  for (const e of allEntries(env)) {
-    const b = baseline.get(e.id);
-    if (b === undefined) {
-      if (e.status === "archived") continue;
-      out.push({ kind: "added", entry: e });
-    } else if (e.updatedAt > b) {
-      out.push({ kind: e.status === "archived" ? "archived" : "updated", entry: e });
+  const changed = new Map<Level, string[]>();
+  const cursor = baseline instanceof TurnCursor ? baseline : baselineSeq.get(baseline);
+  const added = new Set<string>();
+  function include(level: Level, id: string, isNew: boolean) {
+    if (isNew) added.add(id);
+    if (!changed.has(level)) changed.set(level, []);
+    changed.get(level)!.push(id);
+  }
+  if (cursor && cursor.db === env.db) {
+    const rows = env.db.prepare("SELECT id,level,project,born,removed FROM mw_delta WHERE seq > ?");
+    for (const row of rows.iterate(cursor.seq)) {
+      const level = row.level as Level;
+      const id = String(row.id);
+      const isNew = baseline instanceof TurnCursor ? Number(row.born) > cursor.seq : !baseline.has(id);
+      if (!row.removed) include(level, id, isNew);
+      else if (!isNew) {
+        // 沿用 archived 的撤回语义，不复活被硬删除的正文。
+        out.push({ kind: "archived", entry: rowToEntry(level, { id, project: row.project, content: "", status: "archived" }) });
+      }
+    }
+  } else {
+    // 手工构造的时间戳 Map 没有序号，保持原比较语义。
+    for (const { level, id, updatedAt } of memoryVersions(env)) {
+      const previous = baseline.get(id);
+      if (previous === undefined || updatedAt > previous) include(level, id, previous === undefined);
+    }
+  }
+  for (const [level, ids] of changed) {
+    for (let i = 0; i < ids.length; i += 500) {
+      for (const entry of listMemory(env, { level, ids: ids.slice(i, i + 500) })) {
+        if (added.has(entry.id)) {
+          if (entry.status !== "archived") out.push({ kind: "added", entry });
+        } else {
+          out.push({ kind: entry.status === "archived" ? "archived" : "updated", entry });
+        }
+      }
     }
   }
   out.sort((x, y) => {

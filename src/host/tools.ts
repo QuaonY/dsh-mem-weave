@@ -6,6 +6,7 @@
 import { LEVEL_ORDER, err, type Evidence, type Level, type MemoryEntry, type ToolResult, type Verdict } from "../core/types";
 import { zstdAvailable } from "../store/quote";
 import type { WeaveService } from "./service";
+import { identityContext, identityForTool, identityLookup } from "./identity";
 import type { WriteInput } from "../store/govern";
 import { extractMemories } from "../extract/service";
 import { DEFAULT_EXTRACT_CONFIG } from "../extract/extractor";
@@ -28,13 +29,17 @@ export interface WeaveTool {
 
 /** 宿主 execute 的第二参数（只取用得到的部分） */
 export interface ToolExec {
-  agent?: { id?: unknown; session?: { id?: unknown } };
+  sessionId?: unknown;
+  agent?: { id?: unknown; sessionId?: unknown; session?: { id?: unknown } };
 }
 
 export function sessionIdOf(exec: ToolExec | undefined): string | undefined {
   const a = exec?.agent;
-  const v = a?.session?.id ?? a?.id;
-  return v === undefined || v === null || v === "" ? undefined : String(v);
+  for (const value of [a?.session?.id, exec?.sessionId, a?.sessionId, a?.id]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return undefined;
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : fallback);
@@ -82,7 +87,7 @@ export function buildTools(service: WeaveService): WeaveTool[] {
             section: { type: "string" },
             keywords: { type: "array", items: { type: "string" } },
             importance: { type: "number" },
-            semanticKey: { type: "string" },
+            semanticKey: { type: "string", description: "纠正同一事实时沿用原 semanticKey，并保持 level、project、section 一致。仅匹配一条未冻结的普通记忆且风险低时默认原位更新；严格策略仍需审批。" },
             evidence: { type: "array", items: { type: "object" } },
             tier: { type: "string", enum: ["core", "hot", "cold"] },
             validTo: { type: "number" },
@@ -284,7 +289,7 @@ export function buildTools(service: WeaveService): WeaveTool[] {
         name: "weave_distill",
         description:
           "给 weave_backlog 里的一组记忆写一句归纳（≤200 字），替代这组零散条目：成员会归档并用 merged 边指向归纳，24 小时内可撤销。" +
-          "只归纳成员里已有的事实，不要补充新信息（新内容过多会转给主人审核）。不值得归纳就传 skip: true。",
+          "只归纳成员已有的事实，不要补充新信息。覆盖不足时默认跳过并保留原文；严格策略下转人工审批。不值得归纳就传 skip: true。",
         input: {
           type: "object",
           properties: {
@@ -317,7 +322,7 @@ export function buildTools(service: WeaveService): WeaveTool[] {
     {
       descriptor: {
         name: "weave_recall",
-        description: "检索记忆（BM25 + 关联图 RRF），返回可解释 trace",
+        description: "检索普通记忆。询问身份或称呼时仅返回配置的身份信息，不以履历或偏好推断身份。",
         input: {
           type: "object",
           properties: {
@@ -328,10 +333,14 @@ export function buildTools(service: WeaveService): WeaveTool[] {
           required: ["query"],
         },
       },
-      handler: (a) =>
+      handler: (a, exec) =>
         guard(async () => {
+          const query = str(a.query);
+          const sid = sessionIdOf(exec);
+          const intent = identityForTool(service, sid) ?? identityLookup(query);
+          if (intent) return ok({ hits: [], ...identityContext(service, intent, sid) });
           // 语义路可用时走异步召回；不可用时 recallAsync 内部直接退回同步实现
-          const hits = await service.recallAsync(str(a.query), {
+          const hits = await service.recallAsync(query, {
             limit: num(a.limit, 5),
             project: optStr(a.project) ?? null,
           });
@@ -716,7 +725,7 @@ export function buildTools(service: WeaveService): WeaveTool[] {
         name: "weave_user_profile",
         description:
           "生成用户画像，从 user/soul/fact/project 层记忆聚合出用户的偏好、目标、沟通风格、边界等。" +
-          "画像是对现有记忆的派生视图，不替代原始记忆。默认关闭，需要用户在配置中启用。",
+          "画像是对现有记忆的派生视图，不是身份来源。仅在用户要求画像、偏好或经历时使用；不要用来回答我是谁。默认关闭，需要用户在配置中启用。",
         input: {
           type: "object",
           properties: {
@@ -728,8 +737,11 @@ export function buildTools(service: WeaveService): WeaveTool[] {
           },
         },
       },
-      handler: (a) =>
+      handler: (a, exec) =>
         guard(async () => {
+          const sid = sessionIdOf(exec);
+          const intent = identityForTool(service, sid);
+          if (intent) return ok(identityContext(service, intent, sid));
           const config = service.config.profile ?? DEFAULT_PROFILE_CONFIG;
           
           if (!config.enabled) {

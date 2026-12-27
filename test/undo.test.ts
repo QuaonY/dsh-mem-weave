@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { invokeRpc } from "../src/host/rpc";
 import { openService } from "../src/host/index";
 import type { WeaveService } from "../src/host/service";
 import { appendUndo, type UndoRow } from "../src/store/dao";
@@ -75,6 +76,81 @@ describe("undo：撤销台账", () => {
     expect(service.undoList().map((u) => u.id)).not.toContain(row.id);
   });
 
+  it("并发修订在事务内取前值；旧撤销不能覆盖后续版本", async () => {
+    const id = (await service.remember({ level: "fact", content: "初始版本" }, "human")).id!;
+    const original = service.getMemory(id)!;
+    const first = { content: "第一版", confidence: 0.8, validFrom: 123, evidence: [{ sessionId: "s", seq: 1, quote: "原话" }] };
+    await Promise.all([service.revise(id, first, "human"), service.revise(id, { content: "第二版" }, "human")]);
+    const rows = service.undoList().filter(u => u.action === "memory.update");
+    const old = rows.find(u => JSON.parse(u.payload).before.content === original.content)!;
+    const conflict = await invokeRpc(service, "undo/run", { id: old.id });
+    expect(conflict).toMatchObject({ ok: false, code: "E_CAS" });
+    expect(conflict).toHaveProperty("differences", [
+      { field: "content", current: '"第二版"', expected: '"第一版"', restore: '"初始版本"' },
+    ]);
+    expect(service.getMemory(id)?.content).toBe("第二版");
+    expect((await service.undo(rows.find(u => u !== old)!.id)).ok).toBe(true);
+    expect(service.getMemory(id)).toMatchObject(first);
+    expect((await service.undo(old.id)).ok).toBe(true);
+    expect(service.getMemory(id)).toMatchObject({ content: original.content, confidence: original.confidence, validFrom: original.validFrom, evidence: original.evidence });
+  });
+
+  it("undo RPC：三方敏感值均隐藏，列表不传原始台账", async () => {
+    const id = (await service.remember({ level: "fact", content: "项目会议安排" }, "human")).id!;
+    await service.revise(id, { project: "private@example.org" }, "human");
+    await service.revise(id, { project: "token=example-secret" }, "human");
+    const row = service.undoList().find(u => u.payload.includes("token=example-secret"))!;
+    await service.revise(id, { project: "13812345678" }, "human");
+    const out = await invokeRpc(service, "undo/run", { id: row.id });
+    expect(out).toHaveProperty("differences", [{ field: "project", current: null, expected: null, restore: null }]);
+    const list = await invokeRpc(service, "undo/list", {});
+    expect(JSON.stringify([out, list])).not.toMatch(/payload|private@example|example-secret|13812345678/);
+    expect(service.getMemory(id)?.project).toBe("13812345678");
+    expect(service.undoList().some(u => u.id === row.id)).toBe(true);
+  });
+
+  it("复合撤销冲突不泄露成员或伪造差异", async () => {
+    appendUndo(env, { action: "distill.land", target: "missing", actor: "human", payload: { summaryId: "private-member" } });
+    const result = await service.undo(rowOf("distill.land").id);
+    expect(result.code).toBe("E_CAS");
+    expect(result.differences).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain("private-member");
+  });
+
+  it("裁决与落地同事务；故障不产生写入，重试只允许一次", async () => {
+    const id = (await service.remember({ level: "rules", content: "提交前检查格式" }, "agent")).id!;
+    env.db.exec("CREATE TEMP TRIGGER fail_undo BEFORE INSERT ON undo_log BEGIN SELECT RAISE(ABORT, 'fail'); END");
+    expect(await service.decideCandidate(id, "accepted", "human")).toMatchObject({ ok: false, code: "E_DB" });
+    expect(service.listCandidates("pending").map(c => c.id)).toContain(id);
+    expect(service.listMemory({ level: "rules" })).toHaveLength(0);
+    expect(service.undoList()).toHaveLength(0);
+    env.db.exec("DROP TRIGGER fail_undo");
+    const results = await Promise.all([service.decideCandidate(id, "accepted", "human"), service.decideCandidate(id, "rejected", "human")]);
+    expect(results.map(r => r.ok)).toEqual([true, false]);
+    expect(service.audit({ action: "candidate.decide" })).toHaveLength(1);
+  });
+
+  it("提案后已另改正文：拒绝旧提案并回滚裁决审计", async () => {
+    const id = (await service.remember({ level: "fact", content: "原始正文" }, "human")).id!;
+    const candidate = service.proposeRevise(service.getMemory(id)!, { content: "旧提案" }, "agent");
+    await service.revise(id, { content: "新正文" }, "human");
+    expect(await service.decideCandidate(candidate, "accepted", "human")).toMatchObject({ ok: false, code: "E_CAS" });
+    expect(service.listCandidates("pending").map(c => c.id)).not.toContain(candidate);
+    expect(service.listCandidates().find(c => c.id === candidate)?.verdict).toBe("pending");
+    expect(service.audit({ action: "candidate.decide" })).toHaveLength(0);
+    expect(service.getMemory(id)?.content).toBe("新正文");
+  });
+
+  it("撤销旧修订不会覆盖后续同字段编辑或消耗台账", async () => {
+    const id = (await service.remember({ level: "fact", content: "苹果" }, "human")).id!;
+    service.setFlash(id, true, "human");
+    const first = rowOf("memory.flash");
+    service.setFlash(id, false, "human");
+    expect((await service.undo(first.id)).code).toBe("E_CAS");
+    expect(service.undoList().map(u => u.id)).toContain(first.id);
+    expect(service.getMemory(id)?.flash).toBe(false);
+  });
+
   it("memory.update：改写撤销回滚原文", async () => {
     const r = await service.remember({ level: "fact", content: "原始记录内容甲乙丙丁" }, "human");
     const id = String(r.id);
@@ -101,7 +177,7 @@ describe("undo：撤销台账", () => {
     expect(service.getMemory(id)?.status).toBe("active");
     await service.archive(id, "human");
     const un2 = await service.undo(rowOf("memory.restore").id, "human");
-    expect(un2.ok).toBe(true);
+    expect(un2).toMatchObject({ ok: false, code: "E_CAS" });
     expect(service.getMemory(id)?.status).toBe("archived");
   });
 

@@ -146,7 +146,7 @@ describe("schema / openWeaveDb", () => {
 
   it("迁移只加列：删列后重跑 ensureSchema 补回列且不丢数据", () => {
     insertMemory(env, entry({ level: "fact", content: "主人偏好像素风" }));
-    env.db.exec("DROP INDEX ix_fact_semkey");
+    env.db.exec("DROP INDEX ix_fact_semkey; DROP INDEX ix_fact_scoped_semkey; DROP INDEX ux_fact_scoped_hash");
     env.db.exec("ALTER TABLE fact DROP COLUMN semantic_key");
     ensureSchema(env);
     const cols = (env.db.prepare("PRAGMA table_info(fact)").all() as Array<{ name: string }>).map((r) => r.name);

@@ -23,7 +23,7 @@ import {
 } from "./dao";
 import { jaccard, termSet } from "./link";
 import { LAYER_TABLES } from "./schema";
-import { contentHash } from "../core/hash";
+import { contentHash, sha1 } from "../core/hash";
 import { overduePromises, PROMISE_DUE_REASON, promiseLabelOf, type PromiseConfig } from "../core/promise";
 import { formatLocalDate } from "../core/localdate";
 
@@ -148,6 +148,25 @@ function allIds(env: WeaveEnv): Set<string> {
 
 type LinkRow = { src: string; dst: string; kind: string; weight: number; created_at: number };
 
+// 只校验本轮涉及的边和字段，避免后续无关的强化/关键词轮互相阻塞。
+function roundVersion(env: WeaveEnv, action: string, payload: Record<string, unknown>): string {
+  const edges = (payload.removed ?? payload.before ?? []) as Array<{ src: string; dst: string; kind?: string }>;
+  const items = (payload.keywords ?? payload.changes ?? []) as Array<{ id: string }>;
+  const edge = env.db.prepare("SELECT weight, created_at FROM links WHERE src = ? AND dst = ? AND kind = ?");
+  const ids = new Set([...items.map(i => i.id), ...edges.flatMap(l => [l.src, l.dst])]);
+  const versions = [...ids].map(id => {
+    const e = getMemory(env, id);
+    return e && [id, e.level, e.createdAt, e.updatedAt, e.status, e.hash,
+      action === "dream.boost" ? e.boost : action === "dream.links" ? e.keywords : null];
+  });
+  return sha1(JSON.stringify([action, versions, edges.map(l => [l, edge.get(l.src, l.dst, l.kind ?? "co-recall")]), items]));
+}
+
+function logRound(env: WeaveEnv, actor: string, action: string, target: string, payload: Record<string, unknown>, now: number): void {
+  const version = roundVersion(env, action, payload);
+  appendUndo(env, { actor, action, target, payload: { ...payload, version }, now });
+}
+
 /**
  * 删自环、删悬空（一端已不存在；已归档的保留）、无向重复边去重（保留权重大的）、活跃条目补关键词。
  * 删掉的边与补的关键词都进撤销台账。
@@ -195,7 +214,7 @@ export function linkHealth(env: WeaveEnv, actor: string, now: number = Date.now(
     rep.keywords += 1;
   }
   if (removed.length > 0 || fixedKw.length > 0) {
-    appendUndo(env, { actor, action: "dream.links", target: "links", payload: { removed, keywords: fixedKw }, now });
+    logRound(env, actor, "dream.links", "links", { removed, keywords: fixedKw }, now);
     addAudit(env, { actor, action: "dream.links", target: "links", after: JSON.stringify(rep) });
   }
   return rep;
@@ -293,7 +312,7 @@ export function reinforceCoRecall(env: WeaveEnv, cfg: CoRecallConfig, actor: str
     }
   }
   if (before.length > 0 || decayed.length > 0) {
-    appendUndo(env, { actor, action: "dream.co-recall", target: "links", payload: { before: [...before, ...decayed] }, now });
+    logRound(env, actor, "dream.co-recall", "links", { before: [...before, ...decayed] }, now);
   }
   // 水位总是推进（即使本次没有共激活），下次只看新记录
   addAudit(env, { actor, action: "dream.co-recall", target: "links", after: JSON.stringify({ ...rep, until: now }) });
@@ -351,7 +370,7 @@ export function adjustBoost(env: WeaveEnv, cfg: BoostConfig, actor: string, now:
     }
   }
   if (changes.length > 0) {
-    appendUndo(env, { actor, action: "dream.boost", target: "boost", payload: { changes }, now });
+    logRound(env, actor, "dream.boost", "boost", { changes }, now);
     addAudit(env, { actor, action: "dream.boost", target: "boost", after: JSON.stringify({ up: rep.up.length, down: rep.down.length }) });
   }
   return rep;
@@ -601,6 +620,7 @@ export function proposeRules(env: WeaveEnv, cfg: DistillConfig, budget: Candidat
 
 /** dream.links / dream.co-recall / dream.boost 的逆操作 */
 export function undoDreamC(env: WeaveEnv, action: string, payload: Record<string, unknown>): boolean {
+  if (!payload.version || payload.version !== roundVersion(env, action, payload)) return false;
   if (action === "dream.links") {
     const ins = env.db.prepare(
       "INSERT INTO links (src, dst, kind, weight, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(src, dst, kind) DO NOTHING",
