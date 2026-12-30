@@ -1,87 +1,42 @@
-# 推送 v* 标签（如 v1.0.4）时：检查 → 测试 → 打包 → 创建 GitHub Release 并附上 tgz。
-# 推送 main 或手动运行（Actions 页 Run workflow）时：只做检查、测试、打包，
-# 产物放在本次运行的 Artifacts 里，不发 Release。
 name: Release
-
 on:
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          # 插件用到 node:sqlite，和 DSH 自带的 Node 主版本保持一致
-          node-version: 24
-          cache: pnpm
-
-      - name: Check tag matches package.json version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          PKG_VERSION="v$(node -p "require('./package.json').version")"
-          if [ "$PKG_VERSION" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::标签 $GITHUB_REF_NAME 和 package.json 版本 $PKG_VERSION 不一致"
-            exit 1
-          fi
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      - name: Build
-        # 与 CI 一致：先出 lib/，再跑类型检查与测试，避免用例各自并发构建。
-        run: pnpm build
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test
-
-      - name: Pack
-        # prepack 会再构建一次，保证包内产物是最新的
-        run: npm pack
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dsh-mem-weave-tgz
-          path: dsh-mem-weave-*.tgz
-          if-no-files-found: error
-
-      - name: 从 CHANGELOG 取本版说明
-        if: startsWith(github.ref, 'refs/tags/')
+          path: release-out
+      - name: Verify and publish the tested archive
+        working-directory: release-out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          node --input-type=module -e '
-          import fs from "node:fs";
-          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          const text = fs.readFileSync("CHANGELOG.md", "utf8");
-          const start = text.indexOf("## [" + pkg.version + "]");
-          if (start < 0) { console.error("CHANGELOG 缺少 " + pkg.version); process.exit(1); }
-          const rest = text.slice(start);
-          const next = rest.indexOf("\n## [", 1);
-          fs.writeFileSync("RELEASE_NOTES.md", (next < 0 ? rest : rest.slice(0, next)).trim() + "\n");
-          '
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dsh-mem-weave-*.tgz
-          fail_on_unmatched_files: true
-          body_path: RELEASE_NOTES.md
+          set -euo pipefail
+          archive="dsh-mem-weave-${GITHUB_REF_NAME#v}.tgz"
+          test -s "$archive"
+          test -s RELEASE_NOTES.md
+          sha256sum --check "$archive.sha256"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md "$archive" "$archive.sha256"

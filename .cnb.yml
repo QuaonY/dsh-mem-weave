@@ -1,45 +1,59 @@
-# CNB 流水线：推送 v* 标签时构建、打包，创建 CNB Release 并上传安装包。
-# 与 GitHub 的 .github/workflows/release.yml 对应，两边各自产出同版本 tgz。
-$:
+main:
+  push:
+    - docker:
+        image: node:24.22.3
+        volumes:
+          - main:/root/.pnpm-store:copy-on-write
+      stages: &checks
+        - name: 安装依赖
+          script: |
+            set -e
+            npm install -g "$(node -p "require('./package.json').packageManager")"
+            pnpm install --frozen-lockfile --store-dir=/root/.pnpm-store
+        - name: 构建与类型检查
+          script: pnpm build && pnpm typecheck
+        - name: 覆盖率和空库一致性
+          script: |
+            set -e
+            export MEMWEAVE_EMBEDDING_DISCOVERY=0
+            pnpm test:coverage --maxWorkers=3 --minWorkers=1
+            pnpm conformance
+  pull_request:
+    - docker:
+        image: node:24.22.3
+        volumes:
+          - main:/root/.pnpm-store:copy-on-write-read-only
+      stages: *checks
+
+"v*":
   tag_push:
     - docker:
-        image: node:24
+        image: node:24.22.3
       stages:
-        - name: 安装依赖并构建
+        - name: 校验标签并安装依赖
           script: |
             set -e
-            npm install -g pnpm@11.28.5
+            test "$CNB_BRANCH" = "v$(node -p "require('./package.json').version")"
+            npm install -g "$(node -p "require('./package.json').packageManager")"
             pnpm install --frozen-lockfile
+        - name: 构建与发布前检查
+          script: |
+            set -e
+            export MEMWEAVE_EMBEDDING_DISCOVERY=0
             pnpm build
-
-        - name: 打包安装包
-          script: |
-            set -e
-            npm pack
-            ls -lh dsh-mem-weave-*.tgz
-
-        - name: 从 CHANGELOG 取本版说明
-          script: |
-            set -e
-            node --input-type=module -e '
-            import fs from "node:fs";
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const text = fs.readFileSync("CHANGELOG.md", "utf8");
-            const start = text.indexOf("## [" + pkg.version + "]");
-            if (start < 0) { console.error("CHANGELOG 缺少 " + pkg.version); process.exit(1); }
-            const rest = text.slice(start);
-            const next = rest.indexOf("\n## [", 1);
-            fs.writeFileSync("RELEASE_NOTES.md", (next < 0 ? rest : rest.slice(0, next)).trim() + "\n");
-            '
-            head -20 RELEASE_NOTES.md
-
-        - name: 创建 Release
+            pnpm typecheck
+            pnpm test:coverage --maxWorkers=3 --minWorkers=1
+            pnpm conformance
+        - name: 打包并校验发布内容
+          script: RELEASE_TAG="$CNB_BRANCH" node scripts/release.mjs
+        - name: 创建或更新 Release
           type: git:release
           options:
-            descriptionFromFile: RELEASE_NOTES.md
-
-        - name: 上传安装包
+            overlying: true
+            descriptionFromFile: release-out/RELEASE_NOTES.md
+        - name: 上传安装包和校验和
           image: cnbcool/attachments:latest
           settings:
             attachments:
-              - "./dsh-mem-weave-*.tgz"
+              - "./release-out/*.tgz"
+              - "./release-out/*.tgz.sha256"

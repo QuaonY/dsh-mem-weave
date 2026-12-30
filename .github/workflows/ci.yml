@@ -1,83 +1,57 @@
-# CI：Windows + Ubuntu × Node 22 / 24
 name: CI
 
 on:
   push:
-    branches:
-      - main
-      - feat/**
+    branches: [main, 'feat/**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     name: Test on ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
-    
+    timeout-minutes: 35
+    concurrency:
+      group: test-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ matrix.os }}-${{ matrix.node }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-        node: [22, 24]
-        
+        node: ['24.22.3', '26.x']
+    env:
+      MEMWEAVE_EMBEDDING_DISCOVERY: '0'
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build
-        # 先构建再做其余检查：bench 跑分器与打包用例都读 lib/。
-        # 缺产物时它们会各自自动构建，并行跑用例会互相覆盖，导致偶发失败。
-        run: pnpm build
-
-      - name: Type check
-        run: pnpm typecheck
-
-      - name: Run tests with coverage gate
-        # 覆盖率门禁：语句 / 行 70%、分支 / 函数 75%（当前实测约 78 / 78 / 80 / 83），
-        # 低于阈值退出码 1；阈值定义在 vitest.config.ts。
-        # 规模基准：test/scale-bench.test.ts 的 1k p95 < 200ms、10k p95 < 600ms
-        run: pnpm test:coverage
-
-      - name: Check build artifacts
-        run: |
-          test -f lib/index.js || exit 1
-          test -f lib/client.js || exit 1
-        shell: bash
-
-  conformance:
-    name: Conformance check
-    runs-on: ubuntu-latest
-    
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test:coverage --maxWorkers=3 --minWorkers=1
+      - run: pnpm conformance
+      - name: Validate and pack tested build
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24.22.3' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node scripts/release.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24.22.3' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
         with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build
-        run: pnpm build
-
-      - name: Run conformance check
-        run: pnpm conformance
+          name: dsh-mem-weave-tgz
+          path: release-out/
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
