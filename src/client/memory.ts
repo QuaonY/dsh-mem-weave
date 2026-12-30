@@ -47,6 +47,7 @@ interface EntryLike {
   updatedAt: number;
   evidence?: Array<{ sessionId: string; seq: number; quote: string }>;
   /** 高唤醒「闪光灯」条目（检索 ×1.45）；设置页能看到并取消 */
+  is_sensitive?: number;
   flash?: boolean;
 }
 
@@ -102,18 +103,110 @@ function visibleItems(): EntryLike[] {
   const kw = filter.keyword.trim().toLowerCase();
   if (!kw) return items;
   return items.filter(
-    (e) =>
+    (e) => !e.is_sensitive && (
       e.content.toLowerCase().includes(kw) ||
-      (e.keywords ?? []).some((k) => String(k).toLowerCase().includes(kw)),
+      (e.keywords ?? []).some((k) => String(k).toLowerCase().includes(kw))),
   );
+}
+
+const privacyText = (zh: string, en: string) => state.lang === "zh" ? zh : en;
+type SensitiveRow = Pick<EntryLike, "id" | "level" | "updatedAt">;
+
+function sensitivityButton(e: SensitiveRow, sensitive: boolean) {
+  const text = sensitive ? privacyText("标为敏感", "Mark sensitive") : privacyText("取消敏感标记", "Unmark sensitive");
+  const btn = el("button", { type: "button", text });
+  btn.disabled = state.readonly;
+  btn.onclick = async () => {
+    if (state.readonly || btn.disabled) return;
+    const warning = sensitive ? privacyText("将隐藏正文。", "The text will be hidden.") :
+      privacyText("正文将直接显示，并可能用于召回和注入。", "Text will be visible and may be recalled or injected.");
+    if (!window.confirm(`${text} · ${e.level} / ${e.id}?\n${warning}`)) return;
+    btn.disabled = true;
+    try {
+      const out = await rpc("privacy/markSensitive", { id: e.id, level: e.level, sensitive });
+      if (report(out, text)) {
+        drawerId = null;
+        state.data.entry = undefined;
+        await refresh();
+      }
+    } finally { btn.disabled = state.readonly; }
+  };
+  return btn;
+}
+
+function maskedRow(e: SensitiveRow) {
+  const body = el("pre", { class: "mw-pre", hidden: "" });
+  const show = privacyText("查看原文", "Show text");
+  const toggle = el("button", { type: "button", text: show });
+  toggle.onclick = async () => {
+    if (!body.hidden) {
+      body.hidden = true;
+      body.textContent = "";
+      toggle.textContent = show;
+      return;
+    }
+    if (!window.confirm(privacyText("确认在屏幕上显示这条敏感记忆的原文？", "Display this sensitive memory on screen?"))) return;
+    toggle.disabled = true;
+    try {
+      const out = await rpc("memory/get", { id: e.id }) as { ok: boolean; entry?: EntryLike };
+      if (!report(out) || out.entry?.id !== e.id || out.entry.level !== e.level) return;
+      body.textContent = out.entry.content;
+      body.hidden = false;
+      toggle.textContent = privacyText("隐藏原文", "Hide text");
+    } finally { toggle.disabled = false; }
+  };
+  return el("div", { class: "mw-col" }, [el("div", { class: "mw-row" }, [
+    badge(privacyText("敏感", "Sensitive"), "plain"),
+    el("span", { class: "mw-small", text: `${e.level} · ${e.id} · ${fmtTime(e.updatedAt)}` }),
+    toggle, sensitivityButton(e, false),
+  ]), body]);
+}
+
+function sensitivePanel() {
+  const rows = el("div", { class: "mw-col" });
+  const panel = el("details", {}, [el("summary", { text: privacyText("敏感记忆管理", "Sensitive memories") }), rows]);
+  let request = 0;
+  async function load(limit: number) {
+    const seq = ++request;
+    rows.textContent = privacyText("加载中…", "Loading…");
+    const out = await rpc("privacy/getSensitiveMemories", { level: filter.level || undefined, limit: limit + 1 }) as { ok: boolean; memories?: SensitiveRow[] };
+    if (seq !== request || !panel.open) return;
+    if (!out.ok || !Array.isArray(out.memories)) {
+      rows.textContent = t("memory.loadFailed", state.lang);
+      return;
+    }
+    rows.replaceChildren(el("span", { class: "mw-small", text: privacyText("仅按记忆层筛选，默认隐藏原文。", "Filtered by layer only. Text is hidden by default.") }));
+    if (!out.memories.length) rows.append(t("common.empty", state.lang));
+    for (const e of out.memories.slice(0, limit)) rows.append(maskedRow(e));
+    if (out.memories.length > limit) rows.append(el("button", { type: "button", text: privacyText("加载更多", "Load more"), onclick: () => load(limit + PAGE) }));
+  }
+  panel.ontoggle = () => {
+    if (panel.open) void load(PAGE);
+    else { request++; rows.replaceChildren(); }
+  };
+  return panel;
 }
 
 // ---------- 详情抽屉 ----------
 
-function drawer(): HTMLElement {
+function drawer(revealed = false): HTMLElement {
   const out = state.data.entry as { ok?: boolean; entry?: EntryLike; links?: Array<Record<string, unknown>> } | undefined;
   const e = out?.entry;
-  if (!drawerId || !e) return el("div");
+  if (!drawerId || !e || drawerId !== e.id) return el("div");
+  if (e.is_sensitive && !revealed) {
+    const card = el("div", { class: "mw-card mw-row" }, [
+      badge(privacyText("敏感记忆 · 已隐藏", "Sensitive memory · Hidden"), "plain"),
+      el("span", { class: "mw-small", text: `${e.level} · ${e.id}` }),
+      el("button", { type: "button", text: privacyText("查看详情", "Show details"), onclick: () => {
+        if (window.confirm(privacyText("确认显示敏感原文、证据和编辑字段？", "Display sensitive text, evidence and editable fields?"))) card.replaceWith(drawer(true));
+      } }),
+      sensitivityButton(e, false),
+      el("button", { type: "button", text: t("memory.close", state.lang),
+        onclick: () => { drawerId = null; state.data.entry = undefined; void refresh(); },
+      }),
+    ]);
+    return card;
+  }
   const keywords: string[] = [...(e.keywords ?? [])];
 
   const kwBox = el("div", { class: "mw-row" });
@@ -187,6 +280,7 @@ function drawer(): HTMLElement {
       badge(t("option.level." + e.level, state.lang), "plain"),
       badge(t("option.status." + e.status, state.lang), e.status === "active" ? "ok" : "warn"),
       ...(e.flash ? [badge(t("memory.flashOn", state.lang), "warn")] : []),
+      sensitivityButton(e, !e.is_sensitive),
       el("span", { class: "mw-small", text: t("field.id", state.lang) + "：" + e.id }),
       el("button", {
         type: "button",
@@ -348,7 +442,8 @@ export function pageMemory(): HTMLElement {
           el("span", { class: "mw-small", text: t("memory.hits", state.lang) + " " + String(e.accessCount ?? 0) }),
           el("span", { class: "mw-small mw-vrow-time", text: fmtTime(e.updatedAt) }),
         ]),
-        el("div", { class: "mw-vrow-text", title: e.content, text: e.content }),
+        e.is_sensitive ? el("div", { class: "mw-vrow-text", text: privacyText("敏感记忆 · 已隐藏", "Sensitive memory · Hidden") }) :
+          el("div", { class: "mw-vrow-text", title: e.content, text: e.content }),
       ]),
   });
 
@@ -372,6 +467,7 @@ export function pageMemory(): HTMLElement {
       }),
       el("span", { class: "mw-small", text: t("memory.loaded", state.lang).replace("{n}", String(items.length)) }),
     ]),
+    sensitivePanel(),
     list,
     drawer(),
   ]);

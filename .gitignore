@@ -1,4 +1,4 @@
-# 依赖与构建产物（都在本机重建，不进仓库）
+# 依赖与构建产物
 node_modules/
 lib/
 .vendor-cache/
@@ -42,3 +42,70 @@ local-pack.*/
 /baseline.json
 /current.json
 /RELEASE_NOTES.md
+/release-out/
+
+# 本地运行数据
+/update-settings.json
+/embedding-settings.json
+/import-undo/
+/sessions/
+/mirror/
+/models/
+/logs/
+/exports/
+/.dsh/
+/.local/
+/secrets/
+/credentials/
+*.local.json
+*.private.json
+*.secret
+*.keyring
+*.jks
+*.p8
+*.kdbx
+*.ppk
+*.credentials.json
+credentials.json
+secrets.json
+.envrc
+
+# 本地试验、打包与编辑器缓存
+/MemWeave-private-*/
+/bench-results-*/
+/local-pack*/
+/playwright-report/
+/.cache/
+/.vite/
+*.tsbuildinfo
+*.onnx
+*.onnx_data
+*.safetensors
+# 本地凭据、会话导出和诊断产物
+.netrc
+_netrc
+.npmrc.local
+*.env
+*.env.local
+*.token
+*.keystore
+id_rsa
+id_ed25519
+*.db.*.db
+/memweave-history*.json
+/memweave-export*.json
+/memweave-backup*/
+/.pnpm-store/
+/.vitest/
+/.nyc_output/
+/coverage-*/
+/docs/private/
+/docs/local/
+/docs/notes/
+/docs/planning/
+/test/bench/results/
+/test/bench/current.json
+/test/bench/last-*.json
+
+.DS_Store
+Thumbs.db

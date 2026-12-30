@@ -25,6 +25,23 @@ import {
   setEmbeddingProvider,
   setVectorConfig,
 } from "../src/store/vector";
+it("每个 SQLite 连接分别加载向量扩展", () => {
+  const dir = mkdtempSync(join(tmpdir(), "weave-two-connections-"));
+  const a = openWeaveDb(join(dir, "a"));
+  const b = openWeaveDb(join(dir, "b"));
+  try {
+    resetBackendDetection();
+    const first = getVectorBackend(a);
+    expect(getVectorBackend(b)).toBe(first);
+    if (first === "sqlite-vec") {
+      for (const env of [a, b]) expect(env.db.prepare("SELECT vec_version() AS version").get()?.version).toBeTruthy();
+    }
+  } finally {
+    a.close(); b.close(); resetBackendDetection();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 import { setOptionalDepResolver } from "../src/store/vector-loader";
 import { runVectorWorker, getQueueStatus, type EmbeddingProvider } from "../src/store/vector-worker";
 import { vectorRoute, DEFAULT_VECTOR_ROUTE } from "../src/store/recall-vector";

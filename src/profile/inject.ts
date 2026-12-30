@@ -1,3 +1,4 @@
+import { pruneExpiredInferences } from './generator';
 /**
  * 用户画像注入
  * 将画像以简洁的形式注入到 S2，作为"我对你的理解"
@@ -24,6 +25,7 @@ export function generateProfileInjection(
     return '';
   }
   
+  profile = pruneExpiredInferences(profile);
   const sections: string[] = [];
   
   // 标题
@@ -77,6 +79,7 @@ export function generateProfileInjection(
  * 生成详细的画像文本（用于 UI 展示）
  */
 export function generateDetailedProfile(profile: UserProfile): string {
+  profile = pruneExpiredInferences(profile);
   const sections: string[] = [];
   
   sections.push('# 用户画像\n');
@@ -116,6 +119,7 @@ export function generateDetailedProfile(profile: UserProfile): string {
  * 生成简洁的画像文本（用于快速查看）
  */
 export function generateBriefProfile(profile: UserProfile): string {
+  profile = pruneExpiredInferences(profile);
   const sections: string[] = [];
   
   const addBriefSection = (emoji: string, title: string, items: ProfileItem[], maxItems: number = 5) => {

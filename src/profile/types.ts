@@ -39,6 +39,8 @@ export interface ProfileItem {
 
 /** 画像项的单条依据快照 */
 export interface ProfileItemTrace {
+  sourceVersion?: string;
+  project?: string | null;
   /** 源记忆所在层 */
   level: string;
   /** 分类命中规则（如 boundary-keyword / soul-level / default-preference） */
@@ -118,7 +120,7 @@ export interface UserProfile {
  * 画像配置
  */
 export interface ProfileConfig {
-  /** 是否启用画像功能 */
+  /** 兼容旧配置；false 仅用于迁移原先关闭的注入 */
   enabled: boolean;
   
   /** 是否在 S2 注入画像 */
@@ -137,9 +139,18 @@ export interface ProfileConfig {
   sensitiveKeywords: string[];
 }
 
-/**
- * 默认画像配置
- */
+/** 旧总开关关闭时保留不注入的效果，不改写原配置。 */
+export function normalizeProfileConfig(input?: Partial<ProfileConfig>): ProfileConfig {
+  const config = { ...DEFAULT_PROFILE_CONFIG, ...input };
+  return {
+    ...config,
+    enabled: true,
+    injectToS2: config.enabled === true && config.injectToS2 === true,
+    s2Budget: { ...DEFAULT_PROFILE_CONFIG.s2Budget, ...input?.s2Budget },
+    sensitiveKeywords: [...config.sensitiveKeywords],
+  };
+}
+
 export const DEFAULT_PROFILE_CONFIG: ProfileConfig = {
   enabled: true, // 默认启用画像功能
   injectToS2: true,

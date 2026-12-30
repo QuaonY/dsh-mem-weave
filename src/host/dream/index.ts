@@ -76,6 +76,10 @@ export function backlogCounts(host: Pick<DreamHost, "env" | "config">): { terms:
   };
 }
 
+function backfillLimit(value: number): number {
+  return Number.isFinite(value) ? Math.min(20, Math.max(0, Math.trunc(value))) : 20;
+}
+
 /** weave_backlog：最多 20 条待补检索词 + 3 组待归纳（正文按数据给出） */
 export function backlog(host: Pick<DreamHost, "env" | "config">): {
   terms: Array<{ id: string; level: Level; content: string }>;
@@ -83,8 +87,9 @@ export function backlog(host: Pick<DreamHost, "env" | "config">): {
   counts: { terms: number; groups: number };
 } {
   const { env, config } = host;
-  const terms = config.searchTerms.enabled
-    ? termsBacklog(env, Math.min(20, config.searchTerms.backfillPerDream || 20)).map((e) => ({ id: e.id, level: e.level, content: e.content }))
+  const limit = backfillLimit(config.searchTerms.backfillPerDream);
+  const terms = config.searchTerms.enabled && limit > 0
+    ? termsBacklog(env, limit).map((e) => ({ id: e.id, level: e.level, content: e.content }))
     : [];
   const groups = config.distill.enabled
     ? openGroups(env, config.distill.groupMin)
@@ -273,7 +278,7 @@ export function dreamCfg(host: DreamHost): DreamConfigLike {
     maxCandidatesPerDream: config.lifecycle.maxCandidatesPerDream,
     promise: config.promise,
     groupDistill: config.distill,
-    searchTerms: config.searchTerms,
+    searchTerms: { ...config.searchTerms, backfillPerDream: backfillLimit(config.searchTerms.backfillPerDream) },
     localTimeZone: host.timeZone(),
     contracts: (() => {
       try {

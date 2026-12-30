@@ -4,12 +4,16 @@
  */
 
 import { LEVEL_ORDER, err, type Evidence, type Level, type MemoryEntry, type ToolResult, type Verdict } from "../core/types";
-import { zstdAvailable } from "../store/quote";
 import type { WeaveService } from "./service";
-import { identityContext, identityForTool, identityLookup } from "./identity";
+import { classifyQuestion, exclusion, identityContext, identityForTool, matchesQuestion, projectOf, questionForTool, unknownAnswer, type QuestionContext } from "./identity";
+import { openConflictIds } from "./govern";
+import { temporalEvidence } from "./recall/history";
+import { recallDiagnostics, withQuestion } from "./recall";
 import type { WriteInput } from "../store/govern";
 import { extractMemories } from "../extract/service";
 import { DEFAULT_EXTRACT_CONFIG } from "../extract/extractor";
+import { exclusions } from "../profile/generator";
+import { sourceRef } from "../store/derived";
 import { generateUserProfile, generateBriefProfile, DEFAULT_PROFILE_CONFIG } from "../profile";
 
 export interface ToolDescriptor {
@@ -30,7 +34,7 @@ export interface WeaveTool {
 /** 宿主 execute 的第二参数（只取用得到的部分） */
 export interface ToolExec {
   sessionId?: unknown;
-  agent?: { id?: unknown; sessionId?: unknown; session?: { id?: unknown } };
+  agent?: { id?: unknown; sessionId?: unknown; project?: unknown; session?: { id?: unknown; project?: unknown } };
 }
 
 export function sessionIdOf(exec: ToolExec | undefined): string | undefined {
@@ -40,6 +44,20 @@ export function sessionIdOf(exec: ToolExec | undefined): string | undefined {
     if (typeof value === "number" && Number.isFinite(value)) return String(value);
   }
   return undefined;
+}
+
+function toolQuestion(service: WeaveService, exec?: ToolExec, query = ""): QuestionContext {
+  const sessionId = sessionIdOf(exec);
+  const turn = questionForTool(service, sessionId);
+  const project = turn?.project ?? projectOf(exec?.agent);
+  if (turn && (turn.identity || turn.kinds.length)) return turn;
+  return classifyQuestion(query, { sessionId, project, language: service.config.promptLang });
+}
+
+function outputCheck(service: WeaveService, q: QuestionContext) {
+  const frozen = openConflictIds(service.env);
+  const now = Date.now();
+  return (e: MemoryEntry) => e.status === "active" && !exclusion(e, q.project, now, frozen) && matchesQuestion(q, e, service.config.searchTerms.enabled);
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : fallback);
@@ -337,14 +355,35 @@ export function buildTools(service: WeaveService): WeaveTool[] {
         guard(async () => {
           const query = str(a.query);
           const sid = sessionIdOf(exec);
-          const intent = identityForTool(service, sid) ?? identityLookup(query);
-          if (intent) return ok({ hits: [], ...identityContext(service, intent, sid) });
-          // 语义路可用时走异步召回；不可用时 recallAsync 内部直接退回同步实现
-          const hits = await service.recallAsync(query, {
+          const q = toolQuestion(service, exec, query);
+          const identity = q.identity && identityContext(service, q.identity, sid, !!q.kinds.length);
+          if (identity && !q.kinds.length) return ok({ hits: [], ...identity });
+          const requested = optStr(a.project)?.trim();
+          if (requested && requested !== q.project) return ok({ hits: [], ...identity, guidance: unknownAnswer(q) });
+          if (q.kinds.includes("history")) {
+            const { past, current } = temporalEvidence(service, query, q, num(a.limit, 5));
+            if (current) return ok({ mode: "comparison", asOf: q.asOf ?? null, historicalHits: past, currentHits: current,
+              historyUnknown: !past.length, currentUnknown: !current.length, ...identity });
+            return ok({ mode: "history", hits: past, ...(!past.length ? { unknown: true, guidance: unknownAnswer(q) } : {}) });
+          }
+          const diagnostics = recallDiagnostics();
+          const db = service.env.db;
+          const turn = questionForTool(service, sid);
+          const candidates = await withQuestion(q, diagnostics, () => service.recallAsync(query, {
             limit: num(a.limit, 5),
-            project: optStr(a.project) ?? null,
+            project: q.project,
+          }));
+          if (db !== service.env.db || turn !== questionForTool(service, sid)) return ok({ hits: [], guidance: unknownAnswer(q) });
+          const allowed = outputCheck(service, q);
+          const hits = candidates.filter(h => {
+            const current = service.getMemory(h.id);
+            return current && current.updatedAt === h.entry.updatedAt && allowed(current);
           });
+          diagnostics.returned = hits.length;
           return ok({
+            ...identity,
+            diagnostics,
+            ...(!hits.length ? { unknown: true, guidance: [identity?.guidance, unknownAnswer(q)].filter(Boolean).join(" ") } : {}),
             hits: hits.map((h) => ({
               id: h.id,
               level: h.entry.level,
@@ -362,11 +401,18 @@ export function buildTools(service: WeaveService): WeaveTool[] {
         description: "按 id 读记忆全文与元数据（evidence / links / semantic_key）",
         input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
       },
-      handler: (a) =>
+      handler: (a, exec) =>
         guard(() => {
+          const q = toolQuestion(service, exec);
+          const allowed = outputCheck(service, q);
           const e = service.getMemory(str(a.id));
-          if (!e) return err("E_VALID", "memory not found: " + str(a.id));
-          return ok({ entry: e, links: service.linksOf(e.id) });
+          const entry = e && allowed(e) && service.redactForInject([e])[0];
+          if (!entry) return err("E_VALID", "memory not found: " + str(a.id));
+          const links = service.linksOf(entry.id).filter(link => {
+            const other = service.getMemory(link.src === entry.id ? link.dst : link.src);
+            return other && allowed(other);
+          });
+          return ok({ entry, links });
         }),
     },
     {
@@ -379,8 +425,10 @@ export function buildTools(service: WeaveService): WeaveTool[] {
         guard(() => {
           const project = str(a.project);
           const sid = sessionIdOf(exec);
+          const q = toolQuestion(service, exec);
+          if (!q.project || project !== q.project || (q.identity && !q.kinds.length)) return ok({ count: 0, items: [], guidance: unknownAnswer(q) });
           if (sid) service.noteSessionProject(sid, project);
-          const items = service.listMemory({ project, limit: 200 });
+          const items = service.redactForInject(service.listMemory({ project, status: "active", limit: 200 }).filter(outputCheck(service, q)));
           return ok({ project, count: items.length, items });
         }),
     },
@@ -567,15 +615,9 @@ export function buildTools(service: WeaveService): WeaveTool[] {
       },
       handler: (a) =>
         guard(async () => {
-          if (!zstdAvailable()) {
-            service.config.quote.enabled = false;
-            return err("E_UNAVAILABLE", "zstd 解压不可用，原文旁路已关闭");
-          }
-          if (service.config.quote.enabled !== true) {
-            return err("E_UNAVAILABLE", "quote.enabled=false（原文旁路默认关闭）");
-          }
-          // 查前按 mtime 增量同步索引；关键词与语义两路为空时才走这里（renderTurn 已保证）
           const sync = await service.refreshQuoteIndex();
+          if (!sync.available) return err("E_UNAVAILABLE", "zstd 解压不可用，原文旁路已关闭");
+          if (service.paused || service.config.quote.enabled !== true) return err("E_UNAVAILABLE", "原文索引已关闭或暂停");
           return ok({ quotes: service.quoteLookup(str(a.query)), sync });
         }),
     },
@@ -656,7 +698,7 @@ export function buildTools(service: WeaveService): WeaveTool[] {
         name: "weave_extract",
         description: 
           "手动触发记忆抽取。从当前会话的最近对话中自动提取有价值的信息并生成记忆候选。" +
-          "通常系统会自动触发（每 N 轮或空闲时），此工具用于立即抽取。" +
+          "这是手动模型抽取，与每轮本地规则检查和后台索引整理不同。" +
           "抽取的记忆会经过去重、质量评估和风险评估：" +
           "- 低风险的记忆自动接受" +
           "- 高风险的记忆进入候选池等待审核" +
@@ -687,7 +729,9 @@ export function buildTools(service: WeaveService): WeaveTool[] {
           const maxMessages = typeof a.maxMessages === "number" ? a.maxMessages : 10;
           const qualityThreshold = typeof a.qualityThreshold === "number" ? a.qualityThreshold : 0.5;
           
-          // 自动抽取 - 手动触发
+          if (!service.llmCall) return err("E_UNAVAILABLE", "LLM unavailable", {
+            hint: "宿主尚未提供 LLM provider；请改用 weave_remember 手工写入。",
+          });
           const config = {
             ...DEFAULT_EXTRACT_CONFIG,
             maxMessages,
@@ -695,15 +739,14 @@ export function buildTools(service: WeaveService): WeaveTool[] {
           
           const result = await extractMemories(service.env, sid, config, {
             trigger: "manual",
-            // 是否有 LLM 由宿主实际注入的 provider 决定，不再写死 false
-            useLLM: service.llmCall !== null,
-            ...(service.llmCall ? { llmCall: service.llmCall } : {}),
+            useLLM: true,
+            llmCall: service.llmCall,
             qualityThreshold,
           });
 
           if (result.error) {
             return err("E_UNAVAILABLE", result.error, {
-              hint: "宿主尚未提供 LLM provider，weave_extract 暂不可用；请改用 weave_remember 手工写入。",
+              hint: "记忆抽取失败，请检查模型调用状态，或改用 weave_remember 手工写入。",
             });
           }
           
@@ -744,10 +787,17 @@ export function buildTools(service: WeaveService): WeaveTool[] {
           if (intent) return ok(identityContext(service, intent, sid));
           const config = service.config.profile ?? DEFAULT_PROFILE_CONFIG;
           
-          if (!config.enabled) {
-            return err("E_VALID", "画像功能未启用。需要在配置中设置 profile.enabled = true");
+          // 全库画像没有范围参数，不能在生成后再按来源裁剪。
+          const q = toolQuestion(service, exec);
+          const sources = service.listMemory({ status: "active" }).filter(e => ["user", "soul", "fact", "project"].includes(e.level));
+          const allowed = outputCheck(service, q);
+          if (q.kinds.length || !sources.every(allowed)) {
+            const hidden = exclusions(service.env);
+            const items = service.redactForInject(sources.filter(e => allowed(e) && e.level === "user" && !service.hasSensitiveInfo(e.content)
+              && (!hidden.size || !hidden.has(sourceRef(service.env, e).version)))).slice(0, 10);
+            const summary = items.map(e => e.content).join("\n");
+            return ok({ summary, output: summary || unknownAnswer(q), totalItems: items.length, baseMemoryCount: items.length });
           }
-          
           const profile = generateUserProfile(service.env, config);
           const format = str(a.format, "brief");
           

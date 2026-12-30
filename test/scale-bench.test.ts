@@ -58,19 +58,19 @@ describe("规模基准", () => {
 
   function benchmarkRecall(count: number, query: string): { p50: number; p95: number; p99: number } {
     const times: number[] = [];
-    // 减少迭代次数以加快测试
-    const iterations = count >= 10000 ? 5 : Math.min(50, Math.max(5, Math.floor(500 / count)));
+    const iterations = count === 100000 ? 20 : 5;
     
     for (let i = 0; i < iterations; i++) {
       const start = performance.now();
-      recallEntries(env, query, { limit: 5 });
+      const hits = recallEntries(env, query, { limit: 5 });
       const elapsed = performance.now() - start;
+      expect(hits.length).toBeGreaterThan(0);
       times.push(elapsed);
     }
     
     times.sort((a, b) => a - b);
     const p50 = times[Math.floor(times.length * 0.5)];
-    const p95 = times[Math.floor(times.length * 0.95)];
+    const p95 = times[Math.ceil(times.length * 0.95) - 1];
     const p99 = times[Math.floor(times.length * 0.99)];
     
     return { p50, p95, p99 };
@@ -106,25 +106,25 @@ describe("规模基准", () => {
     expect(stats.p95).toBeLessThan(600);
   });
 
-  it.skip("100k 条记忆性能基准（跳过以节省CI时间）", () => {
-    // 插入 100000 条记忆
-    for (let i = 0; i < 100000; i++) {
-      const entry = createEntry(`Memory ${i}: Content ${i % 1000}`, [`tag${i % 1000}`]);
-      insertMemory(env, entry);
-      
-      // 每 10k 条输出一次进度
-      if (i % 10000 === 0 && i > 0) {
-        console.log(`Inserted ${i} entries...`);
+  it("100k 条记忆性能基准", async () => {
+    const { rebuildMemoryFTS } = await import('../src/store/fts');
+    await env.withWrite(() => {
+      const insert = env.db.prepare(`INSERT INTO fact
+        (id, content, keywords, valid_from, created_at, updated_at, source, evidence)
+        VALUES (?, ?, ?, ?, ?, ?, 'test', '[]')`);
+      const now = Date.now();
+      for (let i = 0; i < 100000; i++) {
+        insert.run(newId(), `Memory ${i}: Content ${i % 1000}`, JSON.stringify([`tag${i % 1000}`]), now, now, now);
       }
-    }
+      expect(rebuildMemoryFTS(env)).toBe(100000);
+    });
 
     const stats = benchmarkRecall(100000, "test content");
     
     console.log(`100k entries: p50=${stats.p50.toFixed(2)}ms, p95=${stats.p95.toFixed(2)}ms, p99=${stats.p99.toFixed(2)}ms`);
     
-    // 100k 条可能需要更多时间
     expect(stats.p95).toBeLessThan(200);
-  });
+  }, 120000);
 
   it("数据库体积统计", () => {
     // 插入不同数量级的记忆并测量体积

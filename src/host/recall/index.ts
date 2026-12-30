@@ -17,7 +17,40 @@ import {
   type RouteRank,
   type RuminationConfig,
 } from "../../core/score";
-import { promiseScore, type PromiseConfig } from "../../core/promise";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { getVectorBackend } from "../../store/vector";
+import { exclusion, matchesQuestion, type QuestionContext } from "../identity";
+import { isPending, promiseScore, type PromiseConfig } from "../../core/promise";
+
+export interface RecallDiagnostics {
+  routes: Record<string, number>;
+  rejected: Record<string, number>;
+  semantic: "off" | "unavailable" | "attempted";
+  returned: number;
+  trimmed: number;
+}
+
+export function recallDiagnostics(): RecallDiagnostics {
+  return { routes: {}, rejected: {}, semantic: "off", returned: 0, trimmed: 0 };
+}
+
+// 穿过 service 的同步降级和异步重试，不修改其公共参数，也不共享并发请求状态。
+const requests = new AsyncLocalStorage<{ question: QuestionContext; diagnostics: RecallDiagnostics }>();
+export function withQuestion<T>(question: QuestionContext, diagnostics: RecallDiagnostics, run: () => T): T {
+  return requests.run({ question, diagnostics }, run);
+}
+
+function evidenceFilter(query: string, now: number) {
+  const id = /(?:编号|单号|工单号|订单号)\s*[:：#]?\s*([a-z0-9]+(?:[-_][a-z0-9]+)*)/i.exec(query)?.[1]?.toLowerCase();
+  const due = /(?:到期|待兑现|未完成)(?:的)?(?:约定|承诺)/.test(query);
+  return (entry: MemoryEntry | undefined) => {
+    if (!entry || (entry.validFrom != null && entry.validFrom > now)) return false;
+    if (due && !isPending(entry)) return false;
+    if (!id || !/\d/.test(id)) return true;
+    return [entry.content, ...entry.keywords, ...(entry.searchTerms ?? [])].some(text =>
+      text.toLowerCase().split(/[^a-z0-9_-]+/).includes(id));
+  };
+}
 import { anchorTrace, matchAnchor, resolveTimeZone, type CalendarConfig, type CalendarMatch } from "../../core/calendar";
 import type { SearchTermsConfig } from "../../core/terms";
 import { detectIntent, residueFloor, type EmotionConfig, type IntentConfig } from "../../core/intent";
@@ -47,30 +80,27 @@ export function clearDocTokenCache(): void {
   docTokenCache.clear();
 }
 
-/** 注入页用的召回解释（每条一行，正文截 40 字） */
+/** 注入页用的召回解释（每条一行，不记录正文或检索词） */
 export function recallDetail(hits: RankedHit[]): string {
   return hits
     .map((h, i) => {
-      const brief = h.entry.content.replace(/\s+/g, " ");
       return (i + 1) + ". [" + h.entry.level + "·imp" + h.entry.importance + "] " +
-        (brief.length > 40 ? brief.slice(0, 40) + "…" : brief) +
-        "\n   score=" + h.score.toFixed(5) + "; " + h.explain;
+        h.id +
+        "\n   score=" + h.score.toFixed(5) + "; " + h.explain.split("; terms=")[0];
     })
     .join("\n");
 }
 
 /**
  * FTS 前置候选上限。
- * 最终只注入 hitTopK（默认 5）条，200 条足够覆盖融合、去同质与关联路补全。
+ * 最终只注入 hitTopK（默认 8）条，200 条足够覆盖融合、去同质与关联路补全。
  */
 export const RECALL_PREFILTER_LIMIT = 200;
 
 interface RecallCandidateOpts {
-  project?: string | null;
   aliasGroups?: string[][];
   calendar?: CalendarConfig;
-  now: number;
-  frozen: Set<string>;
+  acceptCandidate: (e: MemoryEntry) => boolean;
   /** 仅供等价测试：false 时走 之前的全量扫描 */
   prefilter?: boolean;
 }
@@ -94,10 +124,8 @@ function loadRecallCandidates(env: WeaveEnv, query: string, o: RecallCandidateOp
   const seen = new Set<string>();
   const accept = (e: MemoryEntry): void => {
     if (seen.has(e.id)) return;
-    if (o.frozen.has(e.id)) return;
-    if (e.validTo !== null && e.validTo !== undefined && e.validTo <= o.now) return;
-    if (o.project !== undefined && o.project !== null && (e.project ?? "") !== o.project) return;
     seen.add(e.id);
+    if (!o.acceptCandidate(e)) return;
     out.push(e);
   };
   for (const e of base) accept(e);
@@ -131,283 +159,71 @@ function addLinkNeighbors(
   }
 }
 
-/** 三路之二：关键词（BM25）+ 关联图（links 一跳），RRF 融合；硬过滤 status/valid_to/conflicts */
-export function recallEntries(
-  env: WeaveEnv,
-  query: string,
-  opts?: {
-    limit?: number;
-    project?: string | null;
-    halfLife?: Record<Level, number>;
-    /** 衰减下限（未给 = `DEFAULT_DECAY_FLOOR`，0 = 不设下限） */
-    decayFloor?: number;
-    rrfK?: number;
-    /** 附录 A recall.routes：启用的路由（缺省 keyword+link；semantic 由向量路占位，未开即空） */
-    routes?: string[];
-    /** 附录 A recall.weights：路由权重（缺省 keyword 1.0 / link 0.5） */
-    weights?: { keyword?: number; semantic?: number; link?: number };
-    /** 附录 A recall.synonymsFile：附加同义词组 */
-    aliasGroups?: string[][];
-    /** 反刍抑制（缺省开） */
-    rumination?: RuminationConfig;
-    /** 去同质（缺省开） */
-    diversity?: DiversityConfig;
-    /** 恢复旧访问加成（仅等价测试） */
-    legacyAccessBonus?: boolean;
-    /** 情绪残响，缺省关闭 */
-    intent?: IntentConfig;
-    emotion?: EmotionConfig;
-    promise?: PromiseConfig;
-    calendar?: CalendarConfig;
-    /** S1 */
-    searchTerms?: SearchTermsConfig;
-    /** 仅供等价测试关闭前置候选（默认开） */
-    prefilter?: boolean;
-    now?: number;
-  },
-): RankedHit[] {
-  const now = opts?.now ?? Date.now();
-  const useKeyword = opts?.routes === undefined || opts.routes.includes("keyword");
-  const useLink = opts?.routes === undefined || opts.routes.includes("link");
-  const groups = mergeAliasGroups(DEFAULT_ALIAS_GROUPS, opts?.aliasGroups);
-  const frozen = new Set<string>();
-  for (const c of listConflicts(env, "open")) {
-    for (const t of c.contenders) frozen.add(t.id);
-  }
-  const acceptCandidate = (e: MemoryEntry): boolean =>
-    !frozen.has(e.id) &&
-    !(e.validTo !== null && e.validTo !== undefined && e.validTo <= now) &&
-    !(opts?.project !== undefined && opts.project !== null && (e.project ?? "") !== opts.project);
-  const entries = loadRecallCandidates(env, query, {
-    project: opts?.project,
-    aliasGroups: opts?.aliasGroups,
-    calendar: opts?.calendar,
-    now,
-    frozen,
-    prefilter: opts?.prefilter,
-  });
-  const entryMap = new Map(entries.map((e) => [e.id, e]));
-  const qTokens = normalizeAliases(tokenize(query), groups);
-  const docs = entries.map((e) => ({
-    id: e.id,
-    tokens: normalizeAliases(
-      cachedDocTokens("c:" + e.id, `${e.updatedAt}|${e.content.length}|${e.keywords.length}`, () =>
-        e.content + " " + e.keywords.join(" "),
-      ),
-      groups,
-    ),
-  }));
-  const bm = bm25Scores(qTokens, docs);
-  const ranked = [...bm.entries()]
-    .filter(([, s]) => s > 0)
-    .sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1));
-  const keywordHit = new Set(useKeyword ? ranked.map(([id]) => id) : []);
-
-  const routes: RouteRank[] = [];
-  if (useKeyword) {
-    const kw = opts?.weights?.keyword ?? 1.0;
-    ranked.forEach(([id], i) => routes.push({ id, rank: i + 1, weight: kw, route: "keyword" }));
-  }
-
-  const linkKinds = new Map<string, Set<string>>();
-  if (useLink) {
-    addLinkNeighbors(env, ranked, entryMap, acceptCandidate);
-    const linkScore = new Map<string, number>();
-    for (const [id] of ranked.slice(0, 3)) {
-      for (const l of getLinks(env, id)) {
-        const other = l.src === id ? l.dst : l.src;
-        // 关联路只负责「带进关键词没找到的」：已是关键词命中的不再叠加，避免同簇互相抬分
-        if (!entryMap.has(other) || other === id || keywordHit.has(other)) continue;
-        linkScore.set(other, (linkScore.get(other) ?? 0) + l.weight);
-        const kinds = linkKinds.get(other) ?? new Set<string>();
-        kinds.add(l.kind);
-        linkKinds.set(other, kinds);
-      }
-    }
-    const lw = opts?.weights?.link ?? 0.5;
-    [...linkScore.entries()]
-      .sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1))
-      .forEach(([id], i) => routes.push({ id, rank: i + 1, weight: lw, route: "link" }));
-  }
-
-  // 窗口内的锚点条目强制进候选池（RRF 记一路 calendar，权重同关联路）
-  const calCfg = opts?.calendar;
-  const tz = calCfg ? resolveTimeZone(calCfg) : "UTC";
-  const calHits = new Map<string, CalendarMatch>();
-  if (calCfg?.enabled) {
-    for (const e of entries) {
-      const m = matchAnchor(e.calendarAnchor, now, tz, calCfg);
-      if (m) calHits.set(e.id, m);
-    }
-    const lw = opts?.weights?.link ?? 0.5;
-    [...calHits.entries()]
-      .sort((x, y) => y[1].boost - x[1].boost || x[1].days - y[1].days || (x[0] < y[0] ? -1 : 1))
-      .forEach(([id], i) => routes.push({ id, rank: i + 1, weight: lw, route: "calendar" }));
-  }
-  const promCfg = opts?.promise;
-
-  // 检索词路。只对 search_terms 做 BM25，权重 0.4、只取前 routeTop 名（实测定参）
-  const termsCfg = opts?.searchTerms;
-  const termsHit = new Map<string, string[]>();
-  // 和 calendar 路一样由自己的开关控制，不受 recall.routes 白名单（旧配置只有 keyword/link）限制
-  if (termsCfg?.enabled) {
-    const tdocs = entries
-      .filter((e) => e.searchTerms && e.searchTerms.length > 0)
-      .map((e) => ({ id: e.id, tokens: normalizeAliases(tokenize(e.searchTerms!.join(" ")), groups) }));
-    if (tdocs.length > 0) {
-      const qset = new Set(qTokens);
-      const tw = termsCfg.routeWeight;
-      [...bm25Scores(qTokens, tdocs).entries()]
-        .filter(([, s]) => s > 0)
-        .sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1))
-        .slice(0, Math.max(1, termsCfg.routeTop))
-        .forEach(([id], i) => {
-          routes.push({ id, rank: i + 1, weight: tw, route: "terms" });
-          // trace：哪几个检索词（别名归一后）和查询有共同分词
-          const terms = entryMap.get(id)!.searchTerms!;
-          termsHit.set(id, terms.filter((t) => normalizeAliases(tokenize(t), groups).some((k) => qset.has(k))));
-        });
-    }
-  }
-
-  const fused = rrfFuse(routes, opts?.rrfK ?? 60);
-  const rum = opts?.rumination ?? DEFAULT_RUMINATION;
-  const recent = rum.enabled
-    ? recentRecallCounts(env, [...fused.keys()], rum.windowHours * 3600000, now)
-    : new Map<string, number>();
-  // 同时指定多个关键词时，近期读过不应让精确目标输给只匹配一项的条目。
-  if (recent.size && new Set(qTokens).size >= 2) {
-    for (const id of recent.keys()) {
-      const entry = entryMap.get(id);
-      if (!entry) continue;
-      const tokens = new Set(tokenize(entry.content));
-      if (qTokens.every(token => tokens.has(token))) recent.delete(id);
-    }
-  }
-  const scored = finalizeRanking(fused, entryMap, now, opts?.halfLife ?? DEFAULT_HALF_LIFE_DAYS, {
-    decayFloor: opts?.decayFloor,
-    recentRecalls: recent,
-    rumination: rum,
-    legacyAccessBonus: opts?.legacyAccessBonus === true,
-    intent: opts?.intent?.enabled ? detectIntent(query, opts.intent) : undefined,
-    intentFactor: opts?.intent?.factor,
-    flashFactor: opts?.emotion?.enabled ? opts.emotion.factor : undefined,
-    extra:
-      promCfg?.enabled || calHits.size > 0 || (opts?.emotion?.enabled && opts.emotion.residue?.enabled)
-        ? (e) => {
-            const p = promCfg?.enabled ? promiseScore(e, now, promCfg) : null;
-            const c = calHits.get(e.id);
-            const floor = residueFloor(e, opts?.emotion);
-            if (!p && !c && floor === null) return null;
-            if (!p && !c) return { decayFloor: floor! };
-            const traces: string[] = [];
-            let factor = 1;
-            if (p) {
-              factor *= p.factor;
-              traces.push(p.trace);
-            }
-            if (c && calCfg) {
-              factor *= 1 + calCfg.factor * c.boost;
-              traces.push(anchorTrace(c));
-            }
-            return { ...(p ? { decay: 1 } : {}), ...(floor !== null ? { decayFloor: floor } : {}), factor, trace: traces.join("; ") };
-          }
-        : undefined,
-  }).map((h) => {
-    const kinds = linkKinds.get(h.id);
-    let explain = kinds && h.routes.includes("link") ? h.explain + "; link=" + [...kinds].sort().join("|") : h.explain;
-    const tm = termsHit.get(h.id);
-    if (tm && h.routes.includes("terms")) explain += "; terms=" + (tm.length > 0 ? tm.join("|") : "?");
-    return explain === h.explain ? h : { ...h, explain };
-  });
-  // 去同质相似度：关键词集合 Jaccard 与正文二元组 Jaccard 取大（两条都有显式关键词时前者才参与）
-  const cache = new Map<string, { kw: Set<string>; body: Set<string> }>();
-  const setsOf = (h: RankedHit) => {
-    let s = cache.get(h.id);
-    if (!s) {
-      s = { kw: new Set(h.entry.keywords.map((k) => k.toLowerCase())), body: new Set(tokenize(h.entry.content)) };
-      cache.set(h.id, s);
-    }
-    return s;
+export interface RecallOptions {
+  diagnostics?: RecallDiagnostics;
+  limit?: number;
+  project?: string | null;
+  halfLife?: Record<Level, number>;
+  /** 衰减下限（未给 = `DEFAULT_DECAY_FLOOR`，0 = 不设下限） */
+  decayFloor?: number;
+  rrfK?: number;
+  /** 附录 A recall.routes：启用的路由（缺省 keyword+link；semantic 需显式启用） */
+  routes?: string[];
+  /** 附录 A recall.weights：路由权重（缺省 keyword 1.0 / link 0.5 / semantic 0.8） */
+  weights?: { keyword?: number; semantic?: number; link?: number };
+  /** 附录 A recall.synonymsFile：附加同义词组 */
+  aliasGroups?: string[][];
+  /** 反刍抑制（缺省开） */
+  rumination?: RuminationConfig;
+  /** 去同质（缺省开） */
+  diversity?: DiversityConfig;
+  /** 恢复旧访问加成（仅等价测试） */
+  legacyAccessBonus?: boolean;
+  /** 情绪残响，缺省关闭 */
+  intent?: IntentConfig;
+  emotion?: EmotionConfig;
+  promise?: PromiseConfig;
+  calendar?: CalendarConfig;
+  /** S1 */
+  searchTerms?: SearchTermsConfig;
+  /** 向量路由 */
+  vector?: {
+    enabled: boolean;
+    weight?: number;
+    topK?: number;
+    minScore?: number;
+    timeoutMs?: number;
   };
-  const sim = (a: RankedHit, b: RankedHit): number => {
-    const x = setsOf(a);
-    const y = setsOf(b);
-    return Math.max(jaccard(x.kw, y.kw), jaccard(x.body, y.body));
-  };
-  return diversify(scored, opts?.limit ?? 5, sim, opts?.diversity ?? DEFAULT_DIVERSITY);
+  /** 查询的 embedding 向量（用于 semantic 路由） */
+  queryEmbedding?: Float32Array | null;
+  /** 仅供等价测试关闭前置候选（默认开） */
+  prefilter?: boolean;
+  now?: number;
 }
 
-/**
- * 异步召回（支持向量路由）
- * 与 recallEntries 相同，但支持：
- * - queryEmbedding: 查询的 embedding 向量（用于 semantic 路由）
- * - vector: 向量路由配置
- * - 异步执行以支持向量搜索
- */
-export async function recallEntriesAsync(
-  env: WeaveEnv,
-  query: string,
-  opts?: {
-    limit?: number;
-    project?: string | null;
-    halfLife?: Record<Level, number>;
-    /** 衰减下限（未给 = `DEFAULT_DECAY_FLOOR`，0 = 不设下限） */
-    decayFloor?: number;
-    rrfK?: number;
-    /** 附录 A recall.routes：启用的路由（缺省 keyword+link；semantic 需显式启用） */
-    routes?: string[];
-    /** 附录 A recall.weights：路由权重（缺省 keyword 1.0 / link 0.5 / semantic 0.8） */
-    weights?: { keyword?: number; semantic?: number; link?: number };
-    /** 附录 A recall.synonymsFile：附加同义词组 */
-    aliasGroups?: string[][];
-    /** 反刍抑制（缺省开） */
-    rumination?: RuminationConfig;
-    /** 去同质（缺省开） */
-    diversity?: DiversityConfig;
-    /** 恢复旧访问加成（仅等价测试） */
-    legacyAccessBonus?: boolean;
-    /** 情绪残响，缺省关闭 */
-    intent?: IntentConfig;
-    emotion?: EmotionConfig;
-    promise?: PromiseConfig;
-    calendar?: CalendarConfig;
-    /** S1 */
-    searchTerms?: SearchTermsConfig;
-    /** 向量路由 */
-    vector?: {
-      enabled: boolean;
-      weight?: number;
-      topK?: number;
-      minScore?: number;
-      timeoutMs?: number;
-    };
-    /** 查询的 embedding 向量（用于 semantic 路由） */
-    queryEmbedding?: Float32Array | null;
-    /** 仅供等价测试关闭前置候选（默认开） */
-    prefilter?: boolean;
-    now?: number;
-  },
-): Promise<RankedHit[]> {
-  const now = opts?.now ?? Date.now();
+function prepareRecall(env: WeaveEnv, query: string, opts?: RecallOptions) {
+  const request = requests.getStore();
+  const now = opts?.now ?? request?.question.now ?? Date.now();
+  const diagnostics = opts?.diagnostics ?? request?.diagnostics;
+  if (diagnostics && opts?.routes?.includes("semantic")) diagnostics.semantic = "unavailable";
   const useKeyword = opts?.routes === undefined || opts.routes.includes("keyword");
   const useLink = opts?.routes === undefined || opts.routes.includes("link");
-  const useSemantic = opts?.routes?.includes("semantic") ?? false;
   const groups = mergeAliasGroups(DEFAULT_ALIAS_GROUPS, opts?.aliasGroups);
   const frozen = new Set<string>();
   for (const c of listConflicts(env, "open")) {
     for (const t of c.contenders) frozen.add(t.id);
   }
-  const acceptCandidate = (e: MemoryEntry): boolean =>
-    !frozen.has(e.id) &&
-    !(e.validTo !== null && e.validTo !== undefined && e.validTo <= now) &&
-    !(opts?.project !== undefined && opts.project !== null && (e.project ?? "") !== opts.project);
+  const acceptCandidate = (e: MemoryEntry): boolean => {
+    const reason = exclusion(e, opts?.project ?? undefined, now, frozen) ??
+      (opts?.project != null && (e.project ?? "") !== opts.project ? "scope" : undefined);
+    if (!reason) return true;
+    if (diagnostics) diagnostics.rejected[reason] = (diagnostics.rejected[reason] ?? 0) + 1;
+    return false;
+  };
   const entries = loadRecallCandidates(env, query, {
-    project: opts?.project,
     aliasGroups: opts?.aliasGroups,
     calendar: opts?.calendar,
-    now,
-    frozen,
+    acceptCandidate,
     prefilter: opts?.prefilter,
   });
   const entryMap = new Map(entries.map((e) => [e.id, e]));
@@ -454,9 +270,21 @@ export async function recallEntriesAsync(
       .forEach(([id], i) => routes.push({ id, rank: i + 1, weight: lw, route: "link" }));
   }
 
+  return { diagnostics, question: request?.question, now, entries, entryMap, qTokens, groups, routes, linkKinds, keywordHit, acceptCandidate };
+}
+
+export function recallEntries(env: WeaveEnv, query: string, opts?: RecallOptions): RankedHit[] {
+  return finishRecall(env, query, prepareRecall(env, query, opts), opts);
+}
+
+export async function recallEntriesAsync(env: WeaveEnv, query: string, opts?: RecallOptions): Promise<RankedHit[]> {
+  const prepared = prepareRecall(env, query, opts);
+  const { entryMap, keywordHit, routes, acceptCandidate } = prepared;
+  const useSemantic = opts?.routes?.includes("semantic") ?? false;
   // 向量路由（semantic route）
   if (useSemantic && opts?.vector?.enabled && opts?.queryEmbedding) {
     try {
+      if (prepared.diagnostics && getVectorBackend(env) !== "disabled") prepared.diagnostics.semantic = "attempted";
       const vectorConfig = {
         ...DEFAULT_VECTOR_ROUTE,
         ...opts.vector,
@@ -468,12 +296,23 @@ export async function recallEntriesAsync(
         excludeIds: keywordHit, // 避免与 keyword 路由重复
       });
       
-      routes.push(...vectorResults);
+      const missing = vectorResults.map(r => r.id).filter(id => !entryMap.has(id));
+      if (missing.length) {
+        for (const e of listMemory(env, { status: "active", ids: missing })) {
+          if (acceptCandidate(e)) entryMap.set(e.id, e);
+        }
+      }
+      routes.push(...vectorResults.filter(r => entryMap.has(r.id)));
     } catch {
-      // 向量路由失败不阻塞（原则）
+      if (prepared.diagnostics) prepared.diagnostics.semantic = "unavailable";
     }
   }
 
+  return finishRecall(env, query, prepared, opts);
+}
+
+function finishRecall(env: WeaveEnv, query: string, prepared: ReturnType<typeof prepareRecall>, opts?: RecallOptions) {
+  const { now, entries, entryMap, qTokens, groups, routes, linkKinds } = prepared;
   // 窗口内的锚点条目强制进候选池（RRF 记一路 calendar，权重同关联路）
   const calCfg = opts?.calendar;
   const tz = calCfg ? resolveTimeZone(calCfg) : "UTC";
@@ -514,7 +353,15 @@ export async function recallEntriesAsync(
     }
   }
 
-  const fused = rrfFuse(routes, opts?.rrfK ?? 60);
+  const eligible = evidenceFilter(query, now);
+  const { diagnostics, question } = prepared;
+  const fused = rrfFuse(routes.filter(route => {
+    const entry = entryMap.get(route.id);
+    if (diagnostics) diagnostics.routes[route.route] = (diagnostics.routes[route.route] ?? 0) + 1;
+    if (entry && eligible(entry) && (!question || matchesQuestion(question, entry, opts?.searchTerms?.enabled))) return true;
+    if (diagnostics) diagnostics.rejected.evidence = (diagnostics.rejected.evidence ?? 0) + 1;
+    return false;
+  }), opts?.rrfK ?? 60);
   const rum = opts?.rumination ?? DEFAULT_RUMINATION;
   const recent = rum.enabled
     ? recentRecallCounts(env, [...fused.keys()], rum.windowHours * 3600000, now)
@@ -579,5 +426,10 @@ export async function recallEntriesAsync(
     const y = setsOf(b);
     return Math.max(jaccard(x.kw, y.kw), jaccard(x.body, y.body));
   };
-  return diversify(scored, opts?.limit ?? 5, sim, opts?.diversity ?? DEFAULT_DIVERSITY);
+  const hits = diversify(scored, opts?.limit ?? 5, sim, opts?.diversity ?? DEFAULT_DIVERSITY);
+  if (diagnostics) {
+    diagnostics.returned = hits.length;
+    diagnostics.trimmed = Math.max(0, scored.length - hits.length);
+  }
+  return hits;
 }

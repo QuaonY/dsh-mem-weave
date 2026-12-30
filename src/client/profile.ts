@@ -1,283 +1,193 @@
 /// <reference lib="dom" />
-/**
- * 忆织 MemWeave —— 用户画像页面
- * 展示从记忆聚合的用户画像，支持查看、修正、删除
- */
-
 import { t } from "../i18n";
-import { badge, dangerConfirm, el, refresh, rpc, sectionCard, state } from "./ui";
-import type { ProfileBasis, ProfileItem, UserProfile } from "../profile/types";
+import { dangerConfirm, el, fmtTime, refresh, report, rpc, state } from "./ui";
+import type { ProfileItem, UserProfile } from "../profile/types";
 
 export async function loadProfile(): Promise<void> {
-  // 加载画像数据
-  const result = (await rpc("profile/get", {})) as { ok: boolean; profile?: UserProfile; enabled?: boolean };
+  const [result, settings] = await Promise.all([rpc("profile/get", {}), rpc("settings/get", {})]);
   state.data.profileResult = result;
+  state.data.injectToS2 = (settings as { profile?: { injectToS2?: boolean } })?.profile?.injectToS2;
+}
+
+const tr = (key: string) => t(key, state.lang);
+const copy = (zh: string, en: string) => state.lang === "zh" ? zh : en;
+
+function button(text: string, click: () => void, write = false): HTMLButtonElement {
+  return el("button", { type: "button", text, onclick: click, disabled: write && state.readonly ? "disabled" : undefined });
+}
+
+function readable(text: string): HTMLElement {
+  const body = el("p", { text, class: "mw-portrait-text" });
+  if (text.length <= 115 && text.split("\n").length <= 3) return body;
+  const short = Array.from(text).slice(0, 110).join("").split("\n").slice(0, 3).join("\n").trimEnd() + "…";
+  body.textContent = short;
+  const more = copy("展开全文", "Read more");
+  const toggle = button(more, () => {
+    const expand = toggle.getAttribute("aria-expanded") !== "true";
+    body.textContent = expand ? text : short;
+    toggle.textContent = expand ? copy("收起", "Show less") : more;
+    toggle.setAttribute("aria-expanded", String(expand));
+  });
+  toggle.className = "mw-portrait-link";
+  toggle.setAttribute("aria-expanded", "false");
+  return el("div", {}, [body, toggle]);
+}
+
+let summaryDraft: string | undefined;
+
+function overview(profile?: UserProfile): HTMLElement {
+  const description = profile?.customDescription || (profile?.baseMemoryCount ? profile.summary : "");
+  const display = readable(description || tr("profile.summary.empty"));
+  const area = el("textarea", { rows: 6, value: description, "aria-label": tr("profile.settings.aiDescription") });
+  const edit = button(copy("编辑摘要", "Edit summary"), () => {
+    display.hidden = edit.hidden = true;
+    editor.hidden = false;
+    area.focus();
+  }, true);
+  area.oninput = () => { summaryDraft = area.value; };
+  const cancel = button(tr("common.cancel"), () => {
+    summaryDraft = undefined;
+    area.value = description;
+    editor.hidden = true;
+    display.hidden = edit.hidden = false;
+    edit.focus();
+  });
+  const save = button(tr("common.save"), async () => {
+    save.disabled = cancel.disabled = true;
+    area.readOnly = true;
+    try {
+      const out = await rpc("profile/updateDescription", { description: area.value.trim() });
+      if (report(out, copy("摘要已保存", "Summary saved"))) {
+        if (summaryDraft === area.value) summaryDraft = undefined;
+        await refresh();
+      }
+    } finally {
+      save.disabled = state.readonly;
+      area.readOnly = cancel.disabled = false;
+    }
+  }, true);
+  save.className = "mw-primary";
+  const editor = el("div", { class: "mw-col", hidden: "" }, [area, el("div", { class: "mw-row" }, [save, cancel])]);
+  if (summaryDraft !== undefined && !state.readonly) {
+    area.value = summaryDraft;
+    display.hidden = edit.hidden = true;
+    editor.hidden = false;
+  }
+  const basis = profile?.basis;
+  const details = basis ? el("details", { class: "mw-small" }, [
+    el("summary", { text: copy(`生成依据 · 采用 ${basis.used} / ${basis.scanned} 条记忆`, `Sources · ${basis.used} of ${basis.scanned} memories used`) }),
+    el("p", { text: [basis.levels.join(" / "), copy(`敏感 ${basis.excluded.sensitive} · 低置信 ${basis.excluded.lowConfidence} · 过期 ${basis.excluded.expired}`, `Sensitive ${basis.excluded.sensitive} · Low confidence ${basis.excluded.lowConfidence} · Expired ${basis.excluded.expired}`), copy("最低置信度", "Minimum confidence") + ` ${Math.round(basis.thresholds.minConfidence * 100)}%`].join("\n"), class: "mw-portrait-text" }),
+  ]) : null;
+  return el("section", { class: "mw-portrait-summary mw-col" }, [
+    el("div", { class: "mw-row mw-portrait-head" }, [el("h4", { text: copy("画像摘要", "Summary") }), edit]), display, editor, details,
+  ]);
+}
+
+function profileRow(item: ProfileItem, remove: () => void): HTMLElement {
+  const trace = item.trace;
+  const evidence = el("div", { class: "mw-portrait-evidence mw-small", hidden: "" }, [
+    el("div", { text: `${tr("profile.evidence.ids")}：${item.evidenceIds?.join(", ") || tr("profile.evidence.none")}` }),
+    el("div", { text: `${tr("profile.evidence.lastConfirmed")}：${item.lastConfirmedAt ? fmtTime(item.lastConfirmedAt) : tr("profile.evidence.never")}` }),
+    trace ? el("div", { text: copy(`来源层 ${trace.level} · 分类规则 ${trace.categoryRule} · 重要度 ${trace.importance} · 访问 ${trace.accessCount} · 记忆置信度 ${trace.memoryConfidence ?? "-"}`, `Layer ${trace.level} · Rule ${trace.categoryRule} · Importance ${trace.importance} · Visits ${trace.accessCount} · Memory confidence ${trace.memoryConfidence ?? "-"}`) }) : null,
+  ]);
+  const view = button(tr("profile.actions.viewEvidence"), () => {
+    evidence.hidden = !evidence.hidden;
+    view.textContent = evidence.hidden ? tr("profile.actions.viewEvidence") : copy("收起依据", "Hide evidence");
+    view.setAttribute("aria-expanded", String(!evidence.hidden));
+  });
+  view.setAttribute("aria-expanded", "false");
+  const del = button(copy("移除", "Remove"), remove, true);
+  del.className = "mw-portrait-remove";
+  return el("article", { class: "mw-portrait-row" }, [
+    readable(item.content),
+    el("div", { class: "mw-row mw-portrait-meta" }, [
+      el("span", { text: `${tr(`profile.source.${item.source}`)} · ${copy("置信度", "Confidence")} ${Math.round(item.confidence * 100)}%` }),
+      trace?.project ? el("span", { text: `${tr("field.project")} · ${trace.project}` }) : null,
+      item.expiresAt ? el("span", { text: `${tr("profile.expiresAt")} ${fmtTime(item.expiresAt).split(" ")[0]}` }) : null,
+      el("div", { class: "mw-portrait-actions" }, [view, del]),
+    ]), evidence,
+  ]);
 }
 
 export function pageProfile(): HTMLElement {
-  const result = state.data.profileResult as { ok: boolean; profile?: UserProfile; enabled?: boolean } | undefined;
-  
-  const container = el("div", { class: "mw-container" });
-
-  // 画像功能开关（设置卡片）
-  const settingsCard = el("div", { class: "mw-card" }, [
-    el("h3", { text: t("profile.settings.title", state.lang) }),
-    el("label", { class: "mw-checkbox-label" }, [
-      el("input", {
-        type: "checkbox",
-        checked: result?.enabled ?? true,
-        onchange: async (e: Event) => {
-          const checked = (e.target as HTMLInputElement).checked;
-          await rpc("profile/setEnabled", { enabled: checked });
-          await loadProfile();
-          refresh();
-        },
-      }),
-      " ",
-      t("profile.settings.enableProfile", state.lang),
-    ]),
-  ]);
-  container.appendChild(settingsCard);
-  
-  if (!result?.ok || !result.enabled) {
-    const infoCard = el("div", { class: "mw-card mw-info" }, [
-      el("p", { text: t("profile.disabled.description", state.lang) }),
-    ]);
-    container.appendChild(infoCard);
-    return container;
+  const result = state.data.profileResult as { ok: boolean; profile?: UserProfile; message?: string } | undefined;
+  const root = el("div", { class: "mw-portrait mw-col" });
+  if (!result?.ok) {
+    root.append(el("div", { role: "alert", class: "mw-hint", text: result?.message || tr("common.actionFailed") }), button(copy("重新加载", "Retry"), refresh));
+    return root;
   }
-
   const profile = result.profile;
-  // 计算所有画像项数量
-  const itemCount = profile ? 
-    (profile.preferences?.length || 0) + 
-    (profile.communicationStyle?.length || 0) + 
-    (profile.goals?.length || 0) + 
-    (profile.boundaries?.length || 0) + 
-    (profile.relationship?.length || 0) : 0;
-    
-  if (!profile || itemCount === 0) {
-    const emptyCard = el("div", { class: "mw-card mw-info" }, [
-      el("h3", { text: t("profile.empty.title", state.lang) }),
-      el("p", { text: t("profile.empty.description", state.lang) }),
-    ]);
-    container.appendChild(emptyCard);
-    return container;
+  const groups = new Map<ProfileItem["category"], ProfileItem[]>();
+  for (const item of [profile?.preferences, profile?.communicationStyle, profile?.goals, profile?.boundaries, profile?.relationship].flatMap(items => items ?? [])) {
+    const group = groups.get(item.category) ?? [];
+    group.push(item);
+    groups.set(item.category, group);
   }
-
-  // AI 画像描述编辑框
-  const descTextarea = el("textarea", {
-    class: "mw-input",
-    rows: 4,
-    style: "width: 100%; box-sizing: border-box; resize: vertical;",
-    placeholder: state.lang === "zh" ? "AI 生成的画像描述，可编辑..." : "AI-generated profile description, editable...",
-    value: profile.customDescription || profile.summary || "",
-  }) as HTMLTextAreaElement;
-  
-  const saveDescBtn = el("button", {
-    class: "mw-btn mw-btn-primary",
-    text: t("common.save", state.lang),
-    onclick: async () => {
-      const newDesc = descTextarea.value.trim();
-      await rpc("profile/updateDescription", { description: newDesc });
-      await loadProfile();
-      refresh();
-    },
-  });
-  
-  const aiDescCard = el("div", { class: "mw-card" }, [
-    el("label", { class: "mw-col", style: "gap: 0.5rem;" }, [
-      el("span", { text: t("profile.settings.aiDescription", state.lang), style: "font-weight: 500;" }),
-      descTextarea,
-    ]),
-    el("div", { class: "mw-btn-row" }, [saveDescBtn]),
-  ]);
-  container.appendChild(aiDescCard);
-
-  // 合并所有画像项
-  const allItems: ProfileItem[] = [
-    ...(profile.preferences || []),
-    ...(profile.communicationStyle || []),
-    ...(profile.goals || []),
-    ...(profile.boundaries || []),
-    ...(profile.relationship || []),
-  ];
-
-  // 按类别分组
-  const byCategory = new Map<string, ProfileItem[]>();
-  for (const item of allItems) {
-    const arr = byCategory.get(item.category) ?? [];
-    arr.push(item);
-    byCategory.set(item.category, arr);
+  const count = [...groups.values()].reduce((n, g) => n + g.length, 0);
+  async function change(method: string, args: Record<string, unknown>, message: string) {
+    if (state.readonly || root.hasAttribute("aria-busy")) return;
+    if (method === "clearAll" ? !dangerConfirm("CLEAR", message) : !window.confirm(message)) return;
+    root.setAttribute("aria-busy", "true");
+    try {
+      if (report(await rpc("profile/" + method, args))) {
+        if (method === 'clearAll') summaryDraft = undefined;
+        await refresh();
+      }
+    } finally { root.removeAttribute("aria-busy"); }
   }
-  
-  // 统计与操作卡片
-  const statsCard = el("div", { class: "mw-card mw-profile-stats-card" }, [
-    el("div", { class: "mw-profile-stats" }, [
-      el("span", { class: "mw-stat" }, [
-        el("strong", { text: String(itemCount) }),
-        " ",
-        t("profile.stats.items", state.lang),
-      ]),
-      el("span", { class: "mw-stat" }, [
-        t("profile.stats.updated", state.lang),
-        " ",
-        el("strong", { text: profile.lastUpdatedAt ? new Date(profile.lastUpdatedAt).toLocaleString() : new Date(profile.generatedAt).toLocaleString() }),
-      ]),
-    ]),
-    el("div", { class: "mw-actions" }, [
-      el("button", {
-        class: "mw-btn mw-primary",
-        text: t("profile.actions.regenerate", state.lang),
-        onclick: () => regenerateProfile(),
-      }),
-      el("button", {
-        class: "mw-btn mw-danger",
-        text: t("profile.actions.clearAll", state.lang),
-        onclick: () => clearAllProfile(),
-      }),
-    ]),
-  ]);
-  container.appendChild(statsCard);
-
-  // 画像依据（读了哪些层、多少条、过滤了多少）——让「为什么画像长这样」可查
-  if (profile.basis) {
-    container.appendChild(el("p", { class: "mw-small", text: basisText(profile.basis) }));
-  }
-
-  // 按类别显示项目
-  const categoryOrder: Array<ProfileItem["category"]> = ["preference", "communication", "goal", "boundary", "relationship"];
-  for (const category of categoryOrder) {
-    const items = byCategory.get(category);
-    if (!items || items.length === 0) continue;
-
-    const categoryCard = renderCategoryCard(category, items);
-    container.appendChild(categoryCard);
-  }
-
-  return container;
-}
-
-function basisText(basis: ProfileBasis): string {
-  const zh = state.lang === "zh";
-  const filtered = `敏感 ${basis.excluded.sensitive} / 低置信 ${basis.excluded.lowConfidence} / 过期 ${basis.excluded.expired}`;
-  return zh
-    ? `依据：${basis.levels.join(" / ")} 共 ${basis.scanned} 条，采用 ${basis.used} 条（${filtered}）；阈值 minConfidence=${basis.thresholds.minConfidence}`
-    : `Basis: ${basis.scanned} memories from ${basis.levels.join(" / ")}, ${basis.used} used (${filtered}); minConfidence=${basis.thresholds.minConfidence}`;
-}
-
-function renderCategoryCard(category: ProfileItem["category"], items: ProfileItem[]): HTMLElement {
-  const categoryName = t(`profile.category.${category}`, state.lang);
-  
-  const itemsContainer = el("div", { class: "mw-profile-items" });
-  
-  for (const item of items) {
-    const itemEl = renderProfileItem(item);
-    itemsContainer.appendChild(itemEl);
-  }
-
-  return sectionCard(categoryName, itemsContainer);
-}
-
-function renderProfileItem(item: ProfileItem): HTMLElement {
-  const sourceColor = item.source === "stated" ? "ok" : item.source === "observed" ? "warn" : "plain";
-  const confidencePercent = Math.round(item.confidence * 100);
-  
-  const header = el("div", { class: "mw-profile-item-header" }, [
-    el("div", { class: "mw-profile-item-badges" }, [
-      badge(t(`profile.source.${item.source}`, state.lang), sourceColor),
-      badge(`${confidencePercent}%`, sourceColor),
-    ]),
-    el("div", { class: "mw-profile-item-actions" }, [
-      el("button", {
-        class: "mw-btn-icon",
-        title: t("profile.actions.viewEvidence", state.lang),
-        text: "🔍",
-        onclick: () => viewEvidence(item),
-      }),
-      el("button", {
-        class: "mw-btn-icon",
-        title: t("profile.actions.delete", state.lang),
-        text: "🗑️",
-        onclick: () => deleteProfileItem(item),
-      }),
-    ]),
-  ]);
-
-  const content = el("div", { class: "mw-profile-item-content" }, [
-    el("p", { text: item.content }),
-  ]);
-
-  if (item.expiresAt) {
-    const expiryDate = new Date(item.expiresAt);
-    const expiryNote = el("div", { class: "mw-profile-item-expiry" }, [
-      el("small", { text: `${t("profile.expiresAt", state.lang)}: ${expiryDate.toLocaleDateString()}` }),
-    ]);
-    content.appendChild(expiryNote);
-  }
-
-  return el("div", { class: "mw-profile-item" }, [header, content]);
-}
-
-async function viewEvidence(item: ProfileItem): Promise<void> {
-  const evidenceIds = item.evidenceIds?.join(", ") || t("profile.evidence.none", state.lang);
-  const lastConfirmed = item.lastConfirmedAt
-    ? new Date(item.lastConfirmedAt).toLocaleString()
-    : t("profile.evidence.never", state.lang);
-  
-  const zh = state.lang === "zh";
-  const trace = item.trace
-    ? `\n` +
-      (zh
-        ? `源层级: ${item.trace.level}\n分类规则: ${item.trace.categoryRule}\n重要度: ${item.trace.importance} · 访问: ${item.trace.accessCount} · 记忆置信度: ${item.trace.memoryConfidence ?? "-"}`
-        : `Level: ${item.trace.level}\nCategory rule: ${item.trace.categoryRule}\nImportance: ${item.trace.importance} · Access: ${item.trace.accessCount} · Memory confidence: ${item.trace.memoryConfidence ?? "-"}`)
-    : "";
-
-  const message = `${t("profile.evidence.title", state.lang)}:\n\n` +
-    `${t("profile.evidence.ids", state.lang)}: ${evidenceIds}\n` +
-    `${t("profile.evidence.lastConfirmed", state.lang)}: ${lastConfirmed}\n` +
-    `${t("profile.evidence.confidence", state.lang)}: ${Math.round(item.confidence * 100)}%` +
-    trace;
-  
-  alert(message);
-}
-
-async function deleteProfileItem(item: ProfileItem): Promise<void> {
-  if (!confirm(t("profile.delete.confirm", state.lang))) return;
-  
-  const result = (await rpc("profile/deleteItem", { 
-    category: item.category, 
-    content: item.content 
-  })) as { ok: boolean };
-  
-  if (result.ok) {
-    await refresh();
-  } else {
-    alert(t("profile.delete.failed", state.lang));
-  }
-}
-
-async function regenerateProfile(): Promise<void> {
-  if (!confirm(t("profile.regenerate.confirm", state.lang))) return;
-  
-  const result = (await rpc("profile/regenerate", {})) as { ok: boolean };
-  
-  if (result.ok) {
-    await refresh();
-  } else {
-    alert(t("profile.regenerate.failed", state.lang));
-  }
-}
-
-async function clearAllProfile(): Promise<void> {
-  const confirmed = dangerConfirm("CLEAR", t("profile.clearAll.confirm", state.lang));
-  if (!confirmed) return;
-  
-  const result = (await rpc("profile/clearAll", {})) as { ok: boolean };
-  
-  if (result.ok) {
-    await refresh();
-  } else {
-    alert(t("profile.clearAll.failed", state.lang));
-  }
+  const regenerate = button(copy("重新生成", "Regenerate"), () => change("regenerate", {}, copy("重新从记忆生成画像？已移除的条目可能再次出现。", "Regenerate from memory? Removed entries may return.")), true);
+  root.append(el("header", { class: "mw-row mw-portrait-head" }, [
+    el("div", {}, [el("h3", { text: tr("profile.summary.title") }), el("div", { class: "mw-small", text: [copy(`共 ${count} 项`, `${count} items`), profile?.generatedAt ? `${tr("profile.stats.updated")} ${fmtTime(profile.lastUpdatedAt ?? profile.generatedAt)}` : ""].filter(Boolean).join(" · ") })]), regenerate,
+  ]));
+  const inject = el("input", { type: "checkbox", name: "injectToS2" });
+  inject.checked = state.data.injectToS2 === true;
+  inject.disabled = state.readonly || typeof state.data.injectToS2 !== "boolean";
+  inject.onchange = async () => {
+    if (inject.disabled || state.readonly) return;
+    const injectToS2 = inject.checked;
+    inject.disabled = true;
+    try {
+      const out = await rpc("settings/update", { patch: { profile: { injectToS2 } } }) as { ok: boolean; persisted: boolean };
+      if (!report(out)) return;
+      state.data.injectToS2 = injectToS2;
+      if (!out.persisted) report({ ok: false, message: copy("已生效，但未保存到磁盘", "Applied but not saved to disk") });
+      await refresh();
+    } finally {
+      inject.checked = state.data.injectToS2 === true;
+      inject.disabled = state.readonly;
+    }
+  };
+  root.append(el("label", { class: "mw-row" }, [inject, copy("首轮将画像注入 S2", "Include profile in first-turn S2")]),
+    el("div", { class: "mw-small", text: typeof state.data.injectToS2 === "boolean"
+      ? copy("关闭后仍会生成画像。手写摘要不会注入。", "Profiles are still generated when off. Custom summaries are never injected.")
+      : copy("无法读取注入设置，请刷新重试。", "Could not load injection settings. Refresh to retry.") }));
+  root.append(overview(profile));
+  if (count) {
+    const filters = el("div", { class: "mw-row mw-portrait-filters", role: "group", "aria-label": copy("按类别筛选", "Filter by category") });
+    const list = el("div", { class: "mw-portrait-list" });
+    const sections = new Map<string, HTMLElement>();
+    const filter = (key: string, label: string) => {
+      const btn = button(label, () => {
+        for (const child of Array.from(filters.children)) child.setAttribute("aria-pressed", String(child === btn));
+        for (const [id, section] of sections) section.hidden = !!key && key !== id;
+      });
+      btn.setAttribute("aria-pressed", String(!key));
+      filters.append(btn);
+    };
+    filter("", copy("全部", "All"));
+    for (const [category, items] of groups) {
+      const title = tr(`profile.category.${category}`);
+      filter(category, `${title} ${items.length}`);
+      const section = el("section", {}, [el("h4", { text: title })]);
+      for (const item of items) section.append(profileRow(item, () => change("deleteItem", { category, content: item.content, sourceVersion: item.trace?.sourceVersion ?? "" }, copy("从画像中移除此项？不会删除原始记忆。", "Remove this item from the profile? The source memory will be kept."))));
+      sections.set(category, section);
+      list.append(section);
+    }
+    root.append(filters, list);
+  } else root.append(el("p", { class: "mw-empty", text: copy("暂无画像条目。可以重新生成，或等待新的记忆。", "No profile items yet. Regenerate or wait for new memories.") }));
+  if (count || profile?.customDescription) root.append(el("footer", { class: "mw-row mw-portrait-head" }, [
+    el("span", { class: "mw-small", text: copy("清空画像不会删除原始记忆。", "Clearing the profile keeps source memories.") }),
+    button(copy("清空画像", "Clear profile"), () => change("clearAll", {}, copy("清空当前画像和自定义摘要？原始记忆会保留。", "Clear profile items and the custom summary? Source memories will be kept.")), true),
+  ]));
+  return root;
 }

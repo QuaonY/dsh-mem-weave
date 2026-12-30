@@ -5,6 +5,7 @@
  * 右栏实时预览（预览与注入同源，hash 钉住）。
  */
 
+import { DEFAULT_BUDGET } from "../core/types";
 import { t } from "../i18n";
 import {
   badge,
@@ -30,7 +31,7 @@ let sub: Sub = "basic";
 let diffVersion = 0;
 
 /**
- * 跨分页的未保存草稿：切分页 / 换预览档位前把当前分页的表单收进来
+ * 跨分页的未保存草稿：切分页前把当前分页的表单收进来
  * 最后由底部「保存与生效」栏一次性提交。键与 persona/update 的 patch 一致（顶层字段整体替换）。
  */
 let draft: Record<string, unknown> = {};
@@ -65,7 +66,7 @@ function rememberPristine(collect: () => Record<string, unknown> | null): void {
   }
   if (!snap) return;
   for (const [k, v] of Object.entries(snap)) {
-    if (!(k in pristine) && !(k in draft)) pristine[k] = v;
+    if (!(k in pristine) && !(k in draft)) pristine[k] = structuredClone(v);
   }
 }
 
@@ -90,7 +91,10 @@ function stashActive(): boolean {
   if (!activeCollect) return true;
   const patch = activeCollect();
   if (patch === null) return false;
-  Object.assign(draft, patch);
+  for (const [key, value] of Object.entries(patch)) {
+    if (unchanged(key, value)) delete draft[key];
+    else draft[key] = value;
+  }
   return true;
 }
 
@@ -166,8 +170,11 @@ function cfg(): Record<string, unknown> {
 }
 
 export async function loadPersona(): Promise<void> {
-  state.data.persona = await rpc("persona/get", {});
-  state.data.preview = await rpc("persona/preview", { modelHint: (state.data.modelHint as string) || undefined });
+  const [persona, settings] = await Promise.all([rpc("persona/get", {}), rpc("settings/get", {})]);
+  state.data.persona = persona;
+  state.data.personaWarnChars = (settings as { budget?: { totalWarnChars?: number } })?.budget?.totalWarnChars;
+  state.data.sessionEnabled = (settings as { multiPersona?: { enabled?: boolean } })?.multiPersona?.enabled ?? null;
+  state.data.preview = await rpc("persona/preview", {});
   state.data.history = ((await rpc("persona/history", { limit: 50 })) as { versions?: unknown })?.versions ?? [];
   state.data.presets = ((await rpc("preset/list", {})) as { presets?: unknown })?.presets ?? [];
 }
@@ -253,7 +260,7 @@ function subBasic(): ViewPart {
     draw();
     return el("div", { class: "mw-names", onclick: (e: Event) => { if (e.target === e.currentTarget) entry.focus(); } }, [chips, hidden]);
   };
-  const charCount = el("span", { class: "mw-small" });
+  const charCount = el("span", { class: "mw-counter" });
   const character = mkArea("character", c.character, 6, t("field.character", state.lang));
   const updateCount = (): void => {
     charCount.textContent = String(character.value.length) + " / 6000";
@@ -340,14 +347,13 @@ function subAppearance(): ViewPart {
       expand.addEventListener("change", () => {
         card.expand = expand.value;
       });
+      const detail = el("textarea", { rows: 4, value: card.detail, "aria-label": t("field.detail", state.lang) });
+      detail.oninput = () => { card.detail = detail.value; };
       table.appendChild(
-        el("section", { class: "mw-item-card" }, [
+        el("section", { class: "mw-item-card mw-appearance-card" }, [
           el("div", { class: "mw-item-head" }, [
-            badge("形象卡 " + String(i + 1), "plain"),
-            el("span", { class: "mw-small", text: t("field.id", state.lang) + "：" + card.id }),
-            el("span", { class: "mw-content" }),
-            el("span", { class: "mw-field-label", text: t("field.who", state.lang) }),
-            who,
+            el("strong", { text: (state.lang === "zh" ? "形象卡 " : "Appearance ") + String(i + 1) }),
+            el("span", { class: "mw-small mw-content", text: t("field.id", state.lang) + ": " + card.id }),
             el("button", {
               type: "button",
               text: t("common.del", state.lang),
@@ -357,14 +363,17 @@ function subAppearance(): ViewPart {
               },
             }),
           ]),
-          el("div", { class: "mw-option-grid" }, [
-            el("label", { class: "mw-field-row" }, [el("span", { class: "mw-field-label", text: t("field.title", state.lang) }), mk("title", card.title)]),
-            el("label", { class: "mw-check-row" }, [autoBox, el("span", { text: t("field.auto", state.lang) })]),
-            el("label", { class: "mw-field-row" }, [el("span", { class: "mw-field-label", text: t("field.expand", state.lang) }), expand]),
+          el("label", { class: "mw-col" }, [el("span", { text: t("field.title", state.lang) }), mk("title", card.title)]),
+          el("div", { class: "mw-persona-fields" }, [
+            el("label", {}, [el("span", { class: "mw-field-label", text: t("field.who", state.lang) }), who]),
+            el("label", {}, [el("span", { class: "mw-field-label", text: t("field.expand", state.lang) }), expand]),
+          ]),
+          el("div", { class: "mw-row mw-persona-checks" }, [
             el("label", { class: "mw-check-row" }, [onBox, el("span", { text: t("field.enabled", state.lang) })]),
+            el("label", { class: "mw-check-row" }, [autoBox, el("span", { text: t("field.auto", state.lang) })]),
           ]),
           el("label", { class: "mw-col" }, [el("span", { text: t("field.brief", state.lang) }), mk("brief", card.brief)]),
-          el("label", { class: "mw-col" }, [el("span", { text: t("field.detail", state.lang) }), mk("detail", card.detail)]),
+          el("label", { class: "mw-col" }, [el("span", { text: t("field.detail", state.lang) }), detail]),
           el("label", { class: "mw-col" }, [el("span", { text: t("field.media", state.lang) }), mediaArea]),
         ]),
       );
@@ -393,17 +402,9 @@ function subAppearance(): ViewPart {
   drawTable();
 
   const node = el("div", { class: "mw-col" }, [
-    el("section", { class: "mw-item-card" }, [
-      el("label", { class: "mw-check-row" }, [
-        enabled,
-        el("span", { text: t("field.enabled", state.lang) + "形象设定" }),
-      ]),
-    ]),
-    el("section", { class: "mw-item-card" }, [
-      el("label", { class: "mw-col" }, [
-        el("span", { class: "mw-field-label", text: t("field.text", state.lang) }),
-        textArea,
-      ]),
+    el("label", { class: "mw-check-row" }, [enabled, el("strong", { text: state.lang === "zh" ? "启用形象设定" : "Enable appearance" })]),
+    el("label", { class: "mw-col" }, [
+      el("span", { text: state.lang === "zh" ? "整体形象描述" : "General appearance" }), textArea,
     ]),
     table,
   ]);
@@ -438,8 +439,9 @@ function subTone(): ViewPart {
   const textArea = el("textarea", { rows: "4", "aria-label": t("field.text", state.lang) }) as HTMLTextAreaElement;
   textArea.value = String(tone.text ?? "");
   const node = el("div", { class: "mw-col" }, [
-    el("label", { class: "mw-check-row" }, [enabled, el("span", { text: t("field.enabled", state.lang) + "语气设定" })]),
-    el("label", { class: "mw-col" }, [el("span", { text: t("field.text", state.lang) }), textArea]),
+    el("label", { class: "mw-check-row" }, [enabled, el("strong", { text: state.lang === "zh" ? "启用语气设定" : "Enable tone" })]),
+    el("label", { class: "mw-col" }, [el("span", { text: state.lang === "zh" ? "语气与表达习惯" : "Tone and phrasing" }), textArea]),
+    el("p", { class: "mw-small", text: state.lang === "zh" ? "可以描述语气、句子长短，也可以写一句示例。" : "Describe tone, sentence length or a sample response." }),
   ]);
   return {
     node,
@@ -465,8 +467,11 @@ function subContracts(): ViewPart {
     contracts.forEach((item, i) => {
       const area = el("textarea", { rows: "2", "aria-label": t("field.contract", state.lang) }) as HTMLTextAreaElement;
       area.value = item.text;
+      const count = el("span", { class: "mw-counter", text: `${item.text.length} / 300` });
       area.addEventListener("input", () => {
         item.text = area.value;
+        count.textContent = `${item.text.length} / 300`;
+        area.setAttribute("aria-invalid", String(item.text.length > 300));
       });
       const onBox = el("input", { type: "checkbox", checked: item.on ? "checked" : undefined }) as HTMLInputElement;
       onBox.addEventListener("change", () => {
@@ -488,21 +493,16 @@ function subContracts(): ViewPart {
               ? [el("span", { class: "mw-small", text: t("persona.contractFromPromotion", state.lang) })]
               : []),
             el("label", { class: "mw-check-row" }, [onBox, el("span", { text: t("field.enabled", state.lang) })]),
-            el("span", { class: "mw-small", text: String(item.text.length) + " / 300 字" }),
-            el("span", { class: "mw-content" }),
-            el("button", { type: "button", text: "↑", "aria-label": "上移契约", onclick: () => move(-1) }),
-            el("button", { type: "button", text: "↓", "aria-label": "下移契约", onclick: () => move(1) }),
-            el("button", {
-              type: "button",
-              text: "×",
-              "aria-label": t("common.del", state.lang),
-              onclick: () => {
+            el("div", { class: "mw-row mw-contract-actions" }, [
+              el("button", { type: "button", text: "↑", disabled: i === 0 ? "disabled" : undefined, "aria-label": state.lang === "zh" ? "上移契约" : "Move up", onclick: () => move(-1) }),
+              el("button", { type: "button", text: "↓", disabled: i === contracts.length - 1 ? "disabled" : undefined, "aria-label": state.lang === "zh" ? "下移契约" : "Move down", onclick: () => move(1) }),
+              el("button", { type: "button", text: t("common.del", state.lang), onclick: () => {
                 contracts.splice(i, 1);
                 drawList();
-              },
-            }),
+              } }),
+            ]),
           ]),
-          el("label", { class: "mw-col" }, [el("span", { text: t("field.contract", state.lang) }), area]),
+          el("div", { class: "mw-col" }, [area, count]),
         ]),
       );
     });
@@ -553,9 +553,13 @@ function subThinking(): ViewPart {
     select.appendChild(opt);
   }
   const custom = el("input", { type: "text", value: langs.includes(cur) ? "" : cur, "aria-label": "custom" }) as HTMLInputElement;
+  const customField = el("label", { class: "mw-field-row" }, [el("span", { class: "mw-field-label", text: t("field.custom", state.lang) }), custom]);
+  const syncLanguage = () => { customField.hidden = select.value !== "custom"; };
+  select.addEventListener("change", syncLanguage);
+  syncLanguage();
   const node = el("div", { class: "mw-col" }, [
     el("label", { class: "mw-field-row" }, [el("span", { class: "mw-field-label", text: t("field.language", state.lang) }), select]),
-    el("label", { class: "mw-field-row" }, [el("span", { class: "mw-field-label", text: t("field.custom", state.lang) }), custom]),
+    customField,
   ]);
   return {
     node,
@@ -583,7 +587,7 @@ function subVersions(): ViewPart {
   const drawDiff = (): void => {
     const v = versions.find((x) => num(x.version) === diffVersion);
     diffBox.textContent = v
-      ? "v" + String(diffVersion) + " → 当前 v" + String((state.status ?? {}).personaVersion ?? "?") + "\n" + diffConfigs((v.config as Record<string, unknown>) ?? {}, cfg())
+      ? `v${diffVersion} → ${state.lang === 'en' ? 'Saved' : '已保存'} v${(state.data.persona as { version?: number })?.version ?? state.status?.personaVersion ?? '?'}\n` + diffConfigs((v.config as Record<string, unknown>) ?? {}, baseCfg())
       : "";
   };
   const node = el("div", { class: "mw-col" });
@@ -597,9 +601,10 @@ function subVersions(): ViewPart {
         el("button", {
           type: "button",
           text: t("persona.diff", state.lang),
-          onclick: () => {
-            diffVersion = ver;
+          onclick: (event: Event) => {
+            diffVersion = diffVersion === ver ? 0 : ver;
             drawDiff();
+            (event.currentTarget as HTMLElement).parentElement?.after(diffBox);
           },
         }),
         el("button", {
@@ -742,13 +747,8 @@ function subPresets(): ViewPart {
     node.appendChild(
       el("div", { class: "mw-row mw-item" }, [
         builtin ? badge(t("persona.presetBuiltin", state.lang), "ok") : badge(id, "plain"),
-        el("span", {
-          class: "mw-small",
-          title: String(p.description ?? ""),
-          text: builtin
-            ? String(p.label ?? id) + (p.description ? " · " + String(p.description) : "")
-            : String(p.label ?? "") + " · " + String(p.spec ?? "") + " · " + fmtTime(p.importedAt),
-        }),
+        el("strong", { class: "mw-preset-name", text: String(p.label || id) }),
+        el("span", { class: "mw-small mw-preset-desc", text: builtin ? String(p.description ?? "") : [p.spec, fmtTime(p.importedAt)].filter(Boolean).join(" · ") }),
         el("button", {
           type: "button",
           text: t("data.export", state.lang),
@@ -916,21 +916,17 @@ function previewPanel(): HTMLElement {
     | { s1?: { prefix?: string; thinking?: string; suffix?: string }; segments?: Array<Record<string, number | string>>; hash?: string; warn?: string[] }
     | undefined;
   const chars = (preview?.segments ?? []).reduce((s, seg) => s + num(seg.chars), 0);
-  const text =
-    (preview?.s1?.prefix ?? "") +
-    "\n--- thinking ---\n" +
-    (preview?.s1?.thinking ?? "") +
-    "\n--- suffix ---\n" +
-    (preview?.s1?.suffix ?? "");
+  const text = [preview?.s1?.prefix, preview?.s1?.thinking, preview?.s1?.suffix].filter(Boolean).join("\n\n");
   const box = el("div", { class: "mw-col" }, [
-    el("pre", { class: "mw-pre", text }),
+    el("pre", { class: "mw-pre", text: text || (state.lang === "en" ? "No persona content to preview." : "暂无可预览的人格内容。") }),
     el("div", { class: "mw-row" }, [
-      badge("体积 " + String(chars) + " " + t("inject.chars", state.lang), chars > 6000 ? "warn" : "plain"),
-      badge("校验 " + String(preview?.hash ?? "-").slice(0, 8), "plain"),
+      badge(String(chars) + " " + t("inject.chars", state.lang), chars > num(state.data.personaWarnChars, DEFAULT_BUDGET.totalWarnChars) ? "warn" : "plain"),
+      badge((state.lang === "en" ? "Hash " : "校验 ") + String(preview?.hash ?? "-").slice(0, 8), "plain"),
     ]),
     ...(preview?.warn ?? []).map((w) => badge(String(w), "warn")),
     el("button", {
       type: "button",
+      disabled: text ? undefined : "disabled",
       text: t("persona.copy", state.lang),
       onclick: () => {
         try {
@@ -986,69 +982,138 @@ async function savePatch(patch: Record<string, unknown>, reload: boolean): Promi
   void refresh();
 }
 
-/** 预览档位下拉：Pro / Flash 两档 + 人格里按模型单独配置过的模型 + 自定义 */
-function modelTierControl(): HTMLElement {
-  const c = cfg();
-  const byModelKeys = new Set<string>();
-  for (const map of [c.selfNameByModel, (c.tone as Record<string, unknown> | undefined)?.byModel, (c.appearance as Record<string, unknown> | undefined)?.byModel]) {
-    if (map && typeof map === "object") for (const k of Object.keys(map as Record<string, unknown>)) if (k.trim()) byModelKeys.add(k.trim());
+const sessionFields = [
+  ["selfName", "自称", "Self name"], ["userName", "用户称呼", "User name"],
+  ["stance", "立场", "Stance"], ["character", "性格", "Character"],
+  ["suffix", "后缀", "Suffix"], ["thinkingLanguage", "思考语言", "Thinking language"],
+  ["appearance", "形象描述", "Appearance"], ["tone", "语气", "Tone"],
+] as const;
+
+// 独立于全局 patch；切换子页时保留输入，写入时只使用已查询的会话 ID。
+const session = {
+  id: "", loaded: "", found: false, expired: false, expiresAt: 0, busy: false, dirty: false, open: false,
+  values: {} as Record<string, string>,
+};
+let syncSessionPanel: () => void;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function sessionPanel(): HTMLElement {
+  const zh = state.lang === "zh";
+  const panel = el("details", { class: "mw-card" }, [el("summary", { text: zh ? "会话人格覆盖" : "Session persona overrides" })]);
+  panel.open = session.open;
+  panel.ontoggle = () => { if (panel.isConnected) session.open = panel.open; };
+  if (state.data.sessionEnabled === null) {
+    panel.append(el("p", { role: "alert", text: zh ? "无法读取会话人格设置，请刷新重试。" : "Cannot load session settings. Refresh to retry." }));
+    return panel;
   }
-  const current = String(state.data.modelHint ?? "");
-  const known = ["", "pro", "flash", ...byModelKeys];
-  const select = el("select", { "aria-label": t("persona.modelHint", state.lang) }) as HTMLSelectElement;
-  const selectedValue = current === "" ? "pro" : known.includes(current) ? current : "__custom";
-  const addOpt = (value: string, label: string): void => {
-    const opt = el("option", { value, text: label }) as HTMLOptionElement;
-    if (value === selectedValue) opt.selected = true;
-    select.appendChild(opt);
+  const enabled = state.data.sessionEnabled !== false;
+  const toggle = el('button', { type: 'button', class: enabled ? '' : 'mw-primary', text: enabled
+    ? (zh ? '停用全部会话覆盖' : 'Disable session overrides')
+    : (zh ? '启用会话人格覆盖' : 'Enable session overrides') });
+  toggle.disabled = state.readonly || session.busy;
+  toggle.onclick = async () => {
+    if (state.readonly || session.busy || toggle.disabled) return;
+    if (enabled && !window.confirm(zh ? '所有会话将改用全局人格，已保存的覆盖不会删除。确认停用？' : 'Use the global persona in all sessions? Saved overrides will be kept.')) return;
+    toggle.disabled = true;
+    try {
+      const out = await rpc('settings/update', { patch: { multiPersona: { enabled: !enabled } } }) as { ok: boolean; persisted: boolean };
+      if (!report(out)) return;
+      state.data.sessionEnabled = !enabled;
+      session.open = true;
+      if (!out.persisted) flash(t('advanced.savedMemoryOnly', state.lang), 'warn');
+      await refresh();
+    } finally { toggle.disabled = state.readonly || session.busy; }
   };
-  addOpt("pro", t("persona.tier.pro", state.lang));
-  addOpt("flash", t("persona.tier.flash", state.lang));
-  for (const k of byModelKeys) if (k !== "pro" && k !== "flash") addOpt(k, k);
-  addOpt("__custom", t("persona.tier.custom", state.lang));
-
-  const custom = el("input", {
-    type: "text",
-    value: selectedValue === "__custom" ? current : "",
-    placeholder: t("field.model", state.lang),
-    "aria-label": t("field.model", state.lang),
-  }) as HTMLInputElement;
-  custom.style.display = selectedValue === "__custom" ? "" : "none";
-
-  const apply = (hint: string): void => {
-    if (!stashActive()) return;
-    state.data.modelHint = hint;
-    void refresh();
-  };
-  select.addEventListener("change", () => {
-    if (select.value === "__custom") {
-      custom.style.display = "";
-      custom.focus();
-      return;
-    }
-    apply(select.value === "pro" ? "" : select.value);
+  if (!enabled) {
+    panel.append(el('p', { class: 'mw-small', text: zh ? '会话人格覆盖未启用。当前所有会话沿用全局人格，启用后可按会话保存覆盖。' : 'Session overrides are disabled. All sessions use the global persona. Enable to save overrides.' }), toggle);
+    return panel;
+  }
+  const label = zh ? "会话 ID" : "Session ID";
+  const id = el("input", { type: "text", value: session.id, placeholder: label, "aria-label": label });
+  const view = el("button", { type: "button", text: zh ? "查看覆盖" : "View overrides", onclick: () => run("get") });
+  const save = el("button", { type: "button", class: "mw-primary", text: zh ? "保存会话覆盖" : "Save overrides", onclick: () => run("set") });
+  const clear = el("button", { type: "button", text: zh ? "清除会话覆盖" : "Clear overrides", onclick: () => run("clear") });
+  const status = el("p", { role: "status", class: "mw-small" });
+  const fields = sessionFields.map(([key, cn, en]) => {
+    const name = zh ? cn : en;
+    const area = el("textarea", { rows: 2, name: key, "aria-label": name });
+    area.oninput = () => {
+      session.values[key] = area.value;
+      session.dirty = true;
+      sync();
+    };
+    return { key, area, node: el("label", { class: "mw-col" }, [name, area]) };
   });
-  custom.addEventListener("change", () => apply(custom.value.trim()));
-
-  // 每个档位一句话说明，当前选中的高亮
-  const active = selectedValue === "__custom" ? (current.toLowerCase().includes("flash") ? "flash" : "custom") : selectedValue === "flash" ? "flash" : selectedValue === "pro" ? "pro" : "custom";
-  const tier = (key: string, title: string, desc: string): HTMLElement =>
-    el("div", { class: "mw-tier-item" + (active === key ? " mw-tier-on" : "") }, [el("b", { text: title }), el("span", { text: desc })]);
-  const proName = String(c.selfNamePro ?? "") || "（未填）";
-  const flashName = String(c.selfNameFlash ?? "") || "（未填）";
-
-  return el("div", { class: "mw-col", "data-nodirty": "1" }, [
-    el("div", { class: "mw-field-row" }, [
-      el("span", { class: "mw-field-label", text: t("persona.modelHint", state.lang) }),
-      el("div", { class: "mw-row" }, [select, custom]),
-    ]),
-    el("p", { class: "mw-small", style: "margin:0", text: t("persona.modelHintHelp", state.lang) }),
-    el("div", { class: "mw-tier-help" }, [
-      tier("pro", "深度对话（Pro）", "主力模型，自称：" + proName),
-      tier("flash", "闪聊（Flash）", "名字带 flash 的快速模型，自称：" + flashName),
-      tier("custom", "其他模型", "按模型名单独配置的那一套"),
-    ]),
-  ]);
+  const form = el("div", { class: "mw-col" }, [status, ...fields.map(f => f.node), el("div", { class: "mw-row" }, [save, clear])]);
+  panel.append(el("p", { class: "mw-small", text: zh ? "仅影响指定会话。留空沿用全局人格，清除后全部恢复全局设置。" : "Only affects this session. Blank fields inherit global settings. Clear to restore all global settings." }), el("div", { class: "mw-row" }, [id, view]), form);
+  function sync() {
+    const target = session.id.trim();
+    toggle.disabled = state.readonly || session.busy;
+    id.disabled = session.busy;
+    view.disabled = session.busy || !target;
+    form.hidden = !session.loaded || target !== session.loaded;
+    form.style.display = form.hidden ? "none" : "";
+    if (session.found && session.expiresAt && Date.now() >= session.expiresAt) {
+      session.found = false;
+      session.expired = true;
+      if (!session.dirty) session.values = {};
+    }
+    const expiry = session.found && session.expiresAt ? new Date(session.expiresAt).toLocaleString() : "";
+    status.textContent = [
+      session.expired ? (zh ? "覆盖已过期，当前使用全局人格" : "Overrides expired. Using global persona.") :
+        session.found ? (zh ? "已设置覆盖" : "Overrides found") : (zh ? "尚无覆盖" : "No overrides"),
+      expiry && (zh ? `到期时间 ${expiry}` : `Expires ${expiry}`),
+      session.dirty && (zh ? "有未保存的会话修改" : "Unsaved session changes"),
+    ].filter(Boolean).join(" · ");
+    clearTimeout(expiryTimer);
+    if (expiry) expiryTimer = setTimeout(sync, Math.min(2147483647, Math.max(1, session.expiresAt - Date.now())));
+    for (const { key, area } of fields) {
+      const value = session.values[key] ?? "";
+      if (area.value !== value) area.value = value;
+      area.readOnly = state.readonly || session.busy;
+    }
+    save.disabled = state.readonly || session.busy || !session.dirty || !fields.some(f => f.area.value.trim());
+    clear.disabled = state.readonly || session.busy || !session.found;
+  }
+  id.oninput = () => { session.id = id.value; sync(); };
+  async function run(action: "get" | "set" | "clear") {
+    const sessionId = session.id.trim();
+    if (!sessionId || session.busy || (action !== "get" && (state.readonly || session.loaded !== sessionId))) return;
+    if (action === "get" && session.dirty && !window.confirm(zh ? "丢弃未保存的会话修改？" : "Discard unsaved session changes?")) return;
+    if (action === "clear" && !window.confirm(zh ? `清除 ${sessionId} 的覆盖和会话草稿？` : `Clear overrides and draft for ${sessionId}?`)) return;
+    session.busy = true;
+    sync();
+    try {
+      const overrides = Object.fromEntries(Object.entries(session.values).filter(([, value]) => value.trim()));
+      if (action !== "get") {
+        const out = await rpc(`persona/${action}SessionPersona`, action === "set" ? { sessionId, overrides } : { sessionId });
+        if (!report(out)) return;
+      }
+      const result = await rpc("persona/getSessionPersona", { sessionId }) as { ok: boolean; found: boolean; expired?: boolean; expiresAt?: number; sessionPersona?: { overrides: Record<string, string> } };
+      if (!report(result)) return;
+      const values = result.sessionPersona?.overrides ?? {};
+      if (typeof result.found !== "boolean" || (action === "clear" && result.found) ||
+          (action === "set" && (!result.found || sessionFields.some(([key]) => values[key] !== overrides[key])))) {
+        flash(t("common.actionFailed", state.lang), "bad");
+        return;
+      }
+      session.loaded = sessionId;
+      session.found = result.found;
+      session.expired = result.expired === true;
+      session.expiresAt = result.expiresAt ?? 0;
+      session.values = { ...values };
+      session.dirty = false;
+    } catch {
+      flash(t("common.actionFailed", state.lang), "bad");
+    } finally {
+      session.busy = false;
+      syncSessionPanel();
+    }
+  }
+  panel.append(toggle);
+  syncSessionPanel = sync;
+  sync();
+  return panel;
 }
 
 export function pagePersona(): HTMLElement {
@@ -1178,14 +1243,9 @@ export function pagePersona(): HTMLElement {
     }),
   ]);
 
-  const editor = el("section", { class: "mw-card" }, [
-    el("h3", { text: t("nav.persona", state.lang) }),
-    modelTierControl(),
+  const editor = el("section", { class: "mw-card mw-persona-editor", "aria-label": t("nav.persona", state.lang) }, [
     tabBar,
-    el("div", { class: "mw-row mw-persona-split" }, [
-      el("div", { class: "mw-col", style: "flex:2;min-width:320px" }, [part.node]),
-      el("div", { class: "mw-col", style: "flex:1;min-width:260px" }, [previewPanel()]),
-    ]),
+    el("div", { class: "mw-persona-split" }, [part.node, previewPanel()]),
   ]);
 
   // 未保存提示：已有草稿，或在本页改了任意字段（版本 / 预设卡分页的操作是即时的，不算草稿）
@@ -1212,5 +1272,5 @@ export function pagePersona(): HTMLElement {
     setDirty(dirty || touched || boxesChanged);
   });
 
-  return el("div", { class: "mw-col" }, [notice.node, editor, actionBar]);
+  return el("div", { class: "mw-col" }, [notice.node, sessionPanel(), editor, actionBar]);
 }

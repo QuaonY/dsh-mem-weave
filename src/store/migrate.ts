@@ -144,6 +144,14 @@ export function ensureSchema(env: WeaveEnv): void {
     }
   }
 
+  // 原文索引：每个文件在一次写事务中占用连续 FTS rowid，旧台账由首次同步重建。
+  if (!env.readonly) {
+    if (!columnNames(env, "session_files").has("first_rowid")) {
+      env.db.exec("ALTER TABLE session_files ADD COLUMN first_rowid INTEGER");
+    }
+    env.db.exec("CREATE INDEX IF NOT EXISTS session_files_first ON session_files(first_rowid)");
+  }
+
   const candidateColumns = columnNames(env, "candidates");
   if (!candidateColumns.has("section")) {
     env.db.exec("ALTER TABLE candidates ADD COLUMN section TEXT");

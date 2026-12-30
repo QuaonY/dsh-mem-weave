@@ -11,6 +11,8 @@ import { ensureSchema } from "../src/store/migrate";
 import { generateUserProfile, pruneExpiredInferences } from "../src/profile/generator";
 import { generateProfileInjection, generateBriefProfile } from "../src/profile/inject";
 import { DEFAULT_PROFILE_CONFIG } from "../src/profile/types";
+import { invokeRpc } from "../src/host/rpc";
+import { defaultConfig, WeaveService } from "../src/host/service";
 import { newId } from "../src/store/dao";
 
 describe("使用者画像生成", () => {
@@ -32,14 +34,6 @@ describe("使用者画像生成", () => {
     const profile = generateUserProfile(env, DEFAULT_PROFILE_CONFIG);
     
     expect(profile.summary).toBe("暂无画像信息。");
-    expect(profile.preferences).toHaveLength(0);
-    expect(profile.baseMemoryCount).toBe(0);
-  });
-
-  it("禁用画像时返回禁用提示", () => {
-    const profile = generateUserProfile(env, { ...DEFAULT_PROFILE_CONFIG, enabled: false });
-    
-    expect(profile.summary).toBe("画像功能未启用");
     expect(profile.preferences).toHaveLength(0);
     expect(profile.baseMemoryCount).toBe(0);
   });
@@ -302,6 +296,62 @@ describe("画像依据可追溯", () => {
       );
     return id;
   }
+
+  it("旧禁用配置仍生成画像，兼容开关不改变注入", async () => {
+    insert('user', '我喜欢编程');
+    const old = { ...DEFAULT_PROFILE_CONFIG, enabled: false };
+    expect(generateUserProfile(env, old).preferences).toHaveLength(1);
+    const service = new WeaveService(env, { ...defaultConfig(tmpDir), profile: old });
+    expect(service.config.profile).toMatchObject({ enabled: true, injectToS2: false });
+    for (const enabled of [false, true]) {
+      expect(await invokeRpc(service, 'profile/setEnabled', { enabled })).toEqual({ ok: true, enabled: true });
+      expect(service.config.profile!.injectToS2).toBe(false);
+    }
+    expect(await invokeRpc(service, 'profile/get', {})).toMatchObject({ enabled: true, profile: { basis: { used: 1 } } });
+    await invokeRpc(service, 'settings/update', { patch: { profile: { injectToS2: true } } });
+    expect(service.config.profile!.injectToS2).toBe(true);
+    await invokeRpc(service, 'settings/update', { patch: { profile: { enabled: false } } });
+    expect(service.config.profile).toMatchObject({ enabled: true, injectToS2: false });
+  });
+
+  it('只排除当前版本；重启保留，清空不影响新记忆，再生成仍经过隐私过滤', async () => {
+    const content = '我喜欢编程';
+    const id = insert('user', content);
+    insert('user', '我喜欢政治');
+    insert('user', '希望提高代码质量');
+    let service = new WeaveService(env, defaultConfig(tmpDir));
+    const rpc = (method: string, args = {}) => invokeRpc(service, 'profile/' + method, args);
+    const before = generateUserProfile(env);
+    expect(await invokeRpc(service, 'profile/clearAll', {}, 'agent')).toMatchObject({ ok: false });
+    expect(await rpc('updateDescription', { description: '私有描述' })).toEqual({ ok: true });
+    expect(await rpc('deleteItem', { category: 'goal', content })).toMatchObject({ ok: false });
+    expect(await rpc('deleteItem', { category: 'preference', content })).toMatchObject({ ok: true, excluded: 1 });
+    expect(pruneExpiredInferences(before).preferences).toHaveLength(0);
+    const reopen = () => {
+      env.close();
+      env = openWeaveDb(tmpDir, { readonly: false });
+      ensureSchema(env);
+      service = new WeaveService(env, defaultConfig(tmpDir));
+    };
+    reopen();
+    expect(await rpc('get')).toMatchObject({ profile: { customDescription: '私有描述', preferences: [], basis: { used: 1 } } });
+    const visible = generateUserProfile(env);
+    expect(visible.basis!.evidenceIds).not.toContain(id);
+    expect(generateProfileInjection(visible, DEFAULT_PROFILE_CONFIG)).not.toMatch(/编程|私有描述/);
+    expect(await rpc('regenerate')).toMatchObject({ profile: { customDescription: '私有描述', basis: { used: 2 } } });
+    expect(await rpc('clearAll')).toMatchObject({ ok: true, excluded: 2 });
+    reopen();
+    expect(await rpc('get')).not.toHaveProperty('profile.customDescription');
+    expect(generateUserProfile(env).basis!.used).toBe(0);
+    expect(env.db.prepare('SELECT content,status FROM user WHERE id=?').get(id)).toMatchObject({ content, status: 'active' });
+    insert('user', '我喜欢阅读');
+    expect(generateUserProfile(env).basis!.used).toBe(1);
+    expect(await rpc('regenerate')).toMatchObject({ profile: { basis: { used: 3, excluded: { sensitive: 1 } } } });
+    await rpc('clearAll');
+    await rpc('updateDescription', { description: '删除此描述' });
+    expect(await service.resetAll('human')).toMatchObject({ ok: true });
+    expect(env.db.prepare('SELECT * FROM profile_overrides').all()).toEqual([]);
+  });
 
   it("basis 记录层、扫描/采用数、三类过滤计数、阈值与证据 id", () => {
     const kept = insert("user", "我喜欢编程");

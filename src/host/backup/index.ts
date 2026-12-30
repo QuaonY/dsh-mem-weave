@@ -2,7 +2,8 @@
  * backup 模块 —— 从 host/service.ts 纯搬迁（行为不变）。
  * 记忆库位置（读/迁移/设置持久化）与 备份恢复完整性。
  */
-import { existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
   clearPointer,
@@ -72,30 +73,67 @@ export function relocate(host: BackupHost, target: string, mode: "copy" | "use",
   if (!checked.ok) return { ok: false, code: "E_VALID", message: checked.message };
   const dir = checked.dir;
   const isDefault = samePath(dir, defaultDataDir());
-  if (samePath(dir, host.env.dataDir)) {
-    if (isDefault) clearPointer();
-    else writePointer(dir);
-    return { ok: true, dir, restartRequired: false, copied: false };
-  }
-  const targetDb = join(dir, "memweave.db");
-  let copied = false;
+  let stage: string | undefined;
+  const published: string[] = [];
   try {
+    if (samePath(dir, host.env.dataDir)) {
+      if (isDefault) clearPointer();
+      else writePointer(dir);
+      return { ok: true, dir, restartRequired: false, copied: false };
+    }
     mkdirSync(dir, { recursive: true });
     if (mode === "copy") {
-      if (existsSync(targetDb)) {
-        return { ok: false, code: "E_EXISTS", message: "目标目录里已经有一个记忆库；如要直接使用它，请选择“使用目标目录里的库”" };
+      const settings = ["settings.json", "update-settings.json"];
+      const reserved = ["memweave.db", "memweave.db-wal", "memweave.db-shm", "memweave.db-journal", ...settings];
+      const conflict = reserved.find(name => lstatSync(join(dir, name), { throwIfNoEntry: false }));
+      if (conflict) {
+        return { ok: false, code: "E_EXISTS", message: `目标目录已有 ${conflict}，请换用空目录或选择“使用目标目录里的库”` };
       }
-      if (targetDb.includes("'")) return { ok: false, code: "E_VALID", message: "路径里不能包含单引号" };
-      host.env.db.exec("VACUUM INTO '" + targetDb + "'");
-      const settings = readSettings(host.env.dataDir);
-      if (Object.keys(settings).length > 0) writeSettings(dir, settings);
-      copied = true;
+      stage = mkdtempSync(join(dir, ".mw-copy-"));
+      const stagedPath = join(stage, 'memweave.db');
+      host.env.db.prepare('VACUUM INTO ?').run(stagedPath);
+      // 备份文件留在原目录，副本不得通过保留策略删除原库的恢复点。
+      const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+      const stagedDb = new DatabaseSync(stagedPath);
+      try {
+        stagedDb.exec('PRAGMA journal_mode=DELETE');
+        if (stagedDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='backups'").get()) {
+          stagedDb.exec('DELETE FROM backups');
+        }
+      } finally { stagedDb.close(); }
+      const files: string[] = [];
+      for (const name of settings) {
+        const source = join(host.env.dataDir, name);
+        if (!lstatSync(source, { throwIfNoEntry: false })) continue;
+        copyFileSync(source, join(stage, name));
+        files.push(name);
+      }
+      // 同卷硬链接原子发布，不覆盖检查后才出现的文件；数据库最后可见。
+      for (const name of [...files, "memweave.db"]) {
+        linkSync(join(stage, name), join(dir, name));
+        published.push(name);
+      }
     }
     if (isDefault) clearPointer();
     else writePointer(dir);
   } catch (e) {
-    return { ok: false, code: "E_IO", message: "无法写入目标目录：" + String(e) };
+    const failed: string[] = [];
+    for (const name of published.reverse()) {
+      try {
+        const path = join(dir, name);
+        const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        const original = lstatSync(join(stage!, name), { bigint: true });
+        if (current && current.dev === original.dev && current.ino === original.ino) unlinkSync(path);
+      } catch { failed.push(name); }
+    }
+    const warning = failed.length ? `；未能回滚：${failed.join("、")}` : "";
+    return { ok: false, code: "E_IO", message: "无法写入目标目录：" + String(e) + warning };
+  } finally {
+    if (stage) {
+      try { rmSync(stage, { recursive: true, force: true }); } catch { /* 临时目录不影响下次复制 */ }
+    }
   }
+  const copied = mode === "copy";
   try {
     if (!host.env.readonly) {
       addAudit(host.env, { actor, action: "data.relocate", target: dir, after: copied ? "copied" : "use-existing" });
@@ -123,25 +161,29 @@ export function persistSettings(host: BackupHost, patch: Record<string, unknown>
   }
 }
 
-export function backupNow(host: BackupHost, label: string): string {
-  // Use the new BackupManager if available
-  if (host.backupManager) {
-    const result = host.backupManager.createBackup({ label });
-    return result.filepath;
+function manualBackupManager(host: BackupHost): BackupManager {
+  if (host.config.backup?.enabled === false || !host.backupManager) {
+    throw new Error("Backup manager not initialized. Enable backup.enabled to create manual backups.");
   }
-  // Fallback to old method
-  return host.env.backup(label);
+  return host.backupManager;
+}
+
+function createManualBackup(host: BackupHost, options: BackupOptions): BackupResult {
+  const manager = manualBackupManager(host);
+  const result = manager.createBackup(options);
+  manager.cleanupOldBackups(host.config.backup?.maxBackups ?? DEFAULT_BACKUP_CONFIG.maxBackups);
+  return result;
+}
+
+export function backupNow(host: BackupHost, label: string): string {
+  return createManualBackup(host, { label }).filepath;
 }
 
 /**
  * 创建备份（增强版，带完整性校验和可选加密）
  */
 export async function createBackup(host: BackupHost, options: BackupOptions = {}): Promise<BackupResult> {
-  if (!host.backupManager) {
-    throw new Error("Backup manager not initialized. Enable backup in config.");
-  }
-
-  const result = host.backupManager.createBackup(options);
+  const result = createManualBackup(host, options);
 
   // 记录审计日志
   await host.env.withWrite(() => {
@@ -152,10 +194,6 @@ export async function createBackup(host: BackupHost, options: BackupOptions = {}
       after: `size: ${result.size}, sha256: ${result.sha256.substring(0, 16)}...`,
     });
   });
-
-  // 清理旧备份
-  const maxBackups = host.config.backup?.maxBackups ?? DEFAULT_BACKUP_CONFIG.maxBackups;
-  host.backupManager.cleanupOldBackups(maxBackups);
 
   return result;
 }
@@ -220,59 +258,39 @@ export async function restoreBackupEnhanced(
 
   try {
     // 0. 获取备份信息（在恢复前）
-    const backupInfo = host.backupManager.listBackups().find((b) => b.id === backupId);
-    if (!backupInfo) {
-      return { ok: false, error: `Backup ${backupId} not found` };
-    }
-
-    // 1. 验证完整性
-    if (verifyIntegrity) {
-      const verification = host.backupManager.verifyBackup(backupId);
-      if (!verification.valid) {
-        return { ok: false, error: verification.error || "Integrity verification failed" };
+    const manager = host.backupManager;
+    const result = await host.env.withExclusive(() => {
+      const backupInfo = manager.listBackups().find(b => b.id === backupId);
+      if (!backupInfo) throw new Error(`Backup ${backupId} not found`);
+      if (verifyIntegrity) {
+        const verification = manager.verifyBackup(backupId);
+        if (!verification.valid) throw new Error(verification.error || "Integrity verification failed");
       }
+      const { tempPath, schemaVersion } = manager.prepareRestore(backupId, decryptionKey);
+      try {
+        const safetyBackup = createSafetyBackup ? manager.createBackup({ label: "before-restore" }).filename : undefined;
+        manager.restoreWithCatalog(tempPath, staged => {
+          ensureSchema(staged);
+          addAudit(staged, {
+            actor: "system", action: "backup.restore", target: backupInfo.filename,
+            after: `restored; schema v${schemaVersion}; safety: ${safetyBackup || "none"}`,
+          });
+        });
+        resetBackendDetection();
+        return { ok: true, restored: backupInfo.filename, safetyBackup, schemaVersion };
+      } finally {
+        if (backupInfo.encrypted) manager.cleanupTempFile(tempPath);
+      }
+    });
+
+    // 文件替换已完成，后续重载异常不能再报告为数据库恢复失败。
+    try {
+      host.scheduleMirror();
+      const reload = host.reload();
+      return Object.assign(result, { reloadOk: reload.ok, reloadMessage: reload.message ?? reload.code });
+    } catch (error) {
+      return Object.assign(result, { reloadOk: false, reloadMessage: String(error) });
     }
-
-    // 2. 创建安全备份
-    let safetyBackupName: string | undefined;
-    if (createSafetyBackup) {
-      const safetyResult = await host.env.withExclusive(() => host.backupManager!.createBackup({ label: "before-restore" }));
-      safetyBackupName = safetyResult.filename;
-    }
-
-    // 3. 准备恢复（解密如果需要）
-    const { tempPath, schemaVersion } = host.backupManager.prepareRestore(backupId, decryptionKey);
-
-    // 4. 执行恢复
-    await host.env.withExclusive(() => host.env.restoreFromBackup(tempPath));
-
-    // 5. 清理临时文件
-    host.backupManager.cleanupTempFile(tempPath);
-
-    // 6. 确保 schema 最新
-    ensureSchema(host.env);
-
-    // 库文件已整体替换：进程级后端缓存指向旧库，必须重探
-    resetBackendDetection();
-
-    // 7. 记录审计
-    await host.env.withWrite(() => addAudit(host.env, {
-      actor: "system",
-      action: "backup.restore",
-      target: backupInfo.filename,
-      after: `restored; schema v${schemaVersion}; safety: ${safetyBackupName || "none"}`,
-    }));
-
-    // 8. 触发重新加载
-    host.scheduleMirror();
-    host.reload();
-
-    return {
-      ok: true,
-      restored: backupInfo.filename,
-      safetyBackup: safetyBackupName,
-      schemaVersion,
-    };
   } catch (e) {
     return {
       ok: false,

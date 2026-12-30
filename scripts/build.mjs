@@ -23,7 +23,7 @@ const shared = {
   minify: false,
   sourcemap: false,
   logLevel: "silent",
-  target: "node22",
+  target: "node24",
 };
 
 const hostResult = await build({
@@ -33,7 +33,7 @@ const hostResult = await build({
   platform: "node",
   format: "esm",
   external: ["node:*", "@deepseek-ai/dsh-typert-protocol", "vectra", "sqlite-vec"],
-  target: "node22",
+  target: "node24",
 });
 
 // client：CJS + 宿主模块表 require("react")（external），产物包 __ModuleLoader__ 工厂

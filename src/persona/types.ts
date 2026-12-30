@@ -40,6 +40,6 @@ export interface MultiPersonaConfig {
 }
 
 export const DEFAULT_MULTI_PERSONA_CONFIG: MultiPersonaConfig = {
-  enabled: false,
+  enabled: true,
   defaultTTL: 86400, // 24 小时
 };

@@ -50,7 +50,7 @@ describe("残响地板", () => {
     expect(residueFloor(mild, on())).toBeNull();
     expect(residueFloor(plain, on())).toBeNull();
     expect(residueFloor(strong, on({ enabled: false }))).toBeNull();
-    expect(residueFloor(strong, { ...DEFAULT_EMOTION, enabled: true })).toBeNull(); // 残响默认关
+    expect(residueFloor(strong, DEFAULT_EMOTION)).toBe(0.55);
     expect(residueFloor(strong, undefined)).toBeNull();
   });
 
@@ -80,7 +80,7 @@ describe("残响地板", () => {
     try {
       ensureSchema(env);
       for (const e of [strong, flash, mild, plain]) insertMemory(env, { ...e, content: "回忆 " + e.content });
-      const offA = recallEntries(env, "回忆", { now: NOW, emotion: { ...DEFAULT_EMOTION, enabled: true } });
+      const offA = recallEntries(env, "回忆", { now: NOW, emotion: { ...DEFAULT_EMOTION, residue: undefined } });
       const offB = recallEntries(env, "回忆", { now: NOW, emotion: { ...DEFAULT_EMOTION, enabled: true, residue: { enabled: false, floor: 0.55, minValence: 0.5 } } });
       expect(offB.map((h) => [h.id, h.score, h.explain])).toEqual(offA.map((h) => [h.id, h.score, h.explain]));
       const hits = recallEntries(env, "回忆", { now: NOW, emotion: on() });

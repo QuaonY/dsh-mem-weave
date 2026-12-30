@@ -1,3 +1,5 @@
+import { binding, bindSummary, conflictSet, eligible, visibleSummary } from './derived';
+import { getStoredMemory } from './dao';
 /**
  * 忆织 MemWeave —— dream 各轮：整理管线的分轮实现。
  * 关联网体检 / 重播强化 / 升级降级 / 询问归档 / 蒸馏阶梯 / 候选上限。
@@ -493,16 +495,30 @@ export interface DistillReport {
 
 /** 同一 project 下活跃 topic ≥ N → project 层摘要（section=distilled）；topic 不归档 */
 export function distillProjects(env: WeaveEnv, cfg: DistillConfig, actor: string, now: number = Date.now()): DistillReport {
+  env.db.exec('SAVEPOINT distill_index');
+  try {
+    const report = rebuildProjects(env, cfg, actor, now);
+    env.db.exec('RELEASE distill_index');
+    return report;
+  } catch (error) {
+    env.db.exec('ROLLBACK TO distill_index; RELEASE distill_index');
+    throw error;
+  }
+}
+
+function rebuildProjects(env: WeaveEnv, cfg: DistillConfig, actor: string, now: number): DistillReport {
   const rep: DistillReport = { summaries: [] };
   if (!cfg.enabled) return rep;
+  const frozen = conflictSet(env);
   const byProject = new Map<string, MemoryEntry[]>();
   for (const t of listMemory(env, { level: "topic", status: "active" })) {
-    if (!t.project) continue;
+    if (!t.project || frozen.has(t.id) || !eligible(t, now)) continue;
     const list = byProject.get(t.project) ?? [];
     list.push(t);
     byProject.set(t.project, list);
   }
-  const existing = listMemory(env, { level: "project", status: "active" }).filter((e) => e.section === DISTILLED_SECTION);
+  const existing = env.db.prepare("SELECT id FROM project WHERE status='active' AND section=?").all(DISTILLED_SECTION)
+    .map(row => getStoredMemory(env, String(row.id))!);
   for (const [project, topics] of [...byProject.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     if (topics.length < cfg.topicsPerProject) continue;
     const sorted = [...topics].sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -513,12 +529,19 @@ export function distillProjects(env: WeaveEnv, cfg: DistillConfig, actor: string
     const content = (
       "项目「" + project + "」主题索引（" + sorted.length + " 条）：\n" + sorted.map((t) => "- [" + t.id + "] " + firstLine(t.content)).join("\n")
     ).slice(0, 1900);
-    const prev = existing.find((e) => e.project === project);
-    if (prev && prev.content === content) continue;
+    // Never overwrite an ordinary project note merely because its section is named distilled.
+    const prev = existing.find(e => e.project === project && eligible(e, now) && !frozen.has(e.id) &&
+      (binding(env, 'summary', e.id) || e.content.startsWith('项目「' + project + '」主题索引（')));
+    if (prev && prev.content === content && visibleSummary(env, prev)) continue;
     let id: string;
     if (prev) {
-      reviseMemory(env, prev.id, { content, keywords: extractKeywords(content) }, actor);
-      appendUndo(env, { actor, action: "dream.status", target: prev.id, payload: { before: { content: prev.content, keywords: prev.keywords } }, now });
+      const previousIndex = {
+        binding: binding(env, 'summary', prev.id),
+        links: env.db.prepare("SELECT dst,weight,created_at FROM links WHERE src=? AND kind='merged'").all(prev.id),
+      };
+      const after = { content, keywords: extractKeywords(content) };
+      if (!reviseMemory(env, prev.id, after, actor).ok) throw new Error('distill update failed');
+      appendUndo(env, { actor, action: "dream.status", target: prev.id, payload: { before: { content: prev.content, keywords: prev.keywords }, after, previousIndex }, now });
       id = prev.id;
     } else {
       id = newId();
@@ -545,10 +568,12 @@ export function distillProjects(env: WeaveEnv, cfg: DistillConfig, actor: string
       });
       appendUndo(env, { actor, action: "memory.write", target: id, payload: { id }, now });
     }
+    env.db.prepare("DELETE FROM links WHERE src=? AND kind='merged'").run(id);
     const link = env.db.prepare(
       "INSERT INTO links (src, dst, kind, weight, created_at) VALUES (?, ?, 'merged', 1, ?) ON CONFLICT(src, dst, kind) DO NOTHING",
     );
     for (const t of sorted) link.run(id, t.id, now);
+    bindSummary(env, id, sorted);
     addAudit(env, { actor, action: "dream.distill", target: id, after: JSON.stringify({ project, topics: sorted.length }) });
     rep.summaries.push(id);
   }

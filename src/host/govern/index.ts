@@ -4,6 +4,8 @@
  * 这里只做 env + config 之上的计算，状态仍由 WeaveService 持有。
  */
 
+import { createHash } from "node:crypto";
+import { getStoredMemory } from "../../store/dao";
 import type { SQLInputValue } from "node:sqlite";
 import { LEVEL_ORDER, type Level, type MemoryEntry } from "../../core/types";
 import { appendUndo, archiveMemory, getMemory, listConflicts as listConflictRows, listMemory, reviseMemory } from "../../store/dao";
@@ -100,13 +102,7 @@ export function listSensitiveMemories(env: WeaveEnv, level?: Level, limit = 100)
   const results: MemoryEntry[] = [];
 
   for (const lv of levels) {
-    const lvResults = listMemory(env, { level: lv, limit }).filter((m) => {
-      const table = LAYER_TABLES[lv];
-      const row = env.db.prepare(`SELECT is_sensitive FROM ${table} WHERE id = ?`).get(m.id) as
-        | { is_sensitive: number }
-        | undefined;
-      return row?.is_sensitive === 1;
-    });
+    const lvResults = listMemory(env, { level: lv, sensitiveOnly: true, limit: limit - results.length });
     results.push(...lvResults);
     if (results.length >= limit) break;
   }
@@ -251,6 +247,36 @@ export function resolveMemoryConflict(
   conflictId: number,
   options: ConflictResolveOptions,
 ): string | undefined {
+  // 同步 RPC 也可能在外层事务中调用，裁决、索引与逆操作必须一起提交。
+  env.db.exec("SAVEPOINT resolve_memory_conflict");
+  try {
+    const result = applyMemoryConflict(env, conflictId, options);
+    env.db.exec("RELEASE resolve_memory_conflict");
+    return result;
+  } catch (error) {
+    env.db.exec("ROLLBACK TO resolve_memory_conflict; RELEASE resolve_memory_conflict");
+    throw error;
+  }
+}
+
+export interface MemoryConflictInverse {
+  archived?: { id: string; status: MemoryEntry["status"] };
+  merged?: Pick<MemoryEntry, "id" | "content" | "keywords">;
+}
+
+export function memoryConflictStamp(env: WeaveEnv, id: number, inverse: MemoryConflictInverse): string {
+  const row = env.db.prepare("SELECT * FROM memory_conflicts WHERE id=? AND status IN ('resolved','ignored')").get(id);
+  if (!row) return "";
+  const members = [row.memory_id_a, row.memory_id_b].map(key => {
+    const entry = getStoredMemory(env, String(key));
+    if (!entry) return null;
+    const { accessCount, ...state } = entry;
+    return state;
+  });
+  return createHash("sha256").update(JSON.stringify([row, members, inverse])).digest("hex");
+}
+
+function applyMemoryConflict(env: WeaveEnv, conflictId: number, options: ConflictResolveOptions): string | undefined {
   const { resolution, merged_content, actor = "human" } = options;
 
   if (!["keep_a", "keep_b", "merge", "complement", "ignore"].includes(resolution)) {
@@ -268,26 +294,16 @@ export function resolveMemoryConflict(
     throw new Error(`Conflict ${conflictId} already ${conflict.status}`);
   }
 
+  const inverse: MemoryConflictInverse = {};
   let mergedMemoryId: string | undefined;
-
-  switch (resolution) {
-    case "keep_a": {
-      const loser = getMemory(env, conflict.memory_id_b);
-      archiveMemory(env, conflict.memory_id_b, actor);
-      if (loser) appendUndo(env, { actor, action: "memory.archive", target: loser.id, payload: { beforeStatus: loser.status } });
-      mergedMemoryId = conflict.memory_id_a;
-      break;
-    }
-
-    case "keep_b": {
-      const loser = getMemory(env, conflict.memory_id_a);
-      archiveMemory(env, conflict.memory_id_a, actor);
-      if (loser) appendUndo(env, { actor, action: "memory.archive", target: loser.id, payload: { beforeStatus: loser.status } });
-      mergedMemoryId = conflict.memory_id_b;
-      break;
-    }
-
-    case "merge": {
+  if (resolution === "keep_a" || resolution === "keep_b" || resolution === "merge") {
+    const a = getMemory(env, conflict.memory_id_a);
+    const b = getMemory(env, conflict.memory_id_b);
+    if (!a || !b || a.id === b.id) throw new Error("invalid conflict memories");
+    const loser = resolution === "keep_b" ? a : b;
+    mergedMemoryId = resolution === "keep_b" ? b.id : a.id;
+    inverse.archived = { id: loser.id, status: loser.status };
+    if (resolution === "merge") {
       // 合并正文与写入/修订走同一套把关：长度、敏感词；落库走 reviseMemory（hash/FTS/向量同步）
       const content = (merged_content ?? "").trim();
       if (!content) {
@@ -300,34 +316,18 @@ export function resolveMemoryConflict(
       if (sensitive) {
         throw new Error("sensitive pattern matched: " + sensitive);
       }
-      const a = getMemory(env, conflict.memory_id_a);
-      const b = getMemory(env, conflict.memory_id_b);
-      if (!a || !b) {
-        throw new Error("conflict memories not found");
-      }
-      const r = reviseMemory(env, a.id, { content, keywords: extractKeywords(content) }, actor);
-      if (!r.ok) {
-        throw new Error("merge revise failed: " + (r.code ?? "unknown"));
-      }
-      appendUndo(env, { actor, action: "memory.update", target: a.id, payload: { before: { content: a.content, keywords: a.keywords } } });
-      archiveMemory(env, b.id, actor);
-      appendUndo(env, { actor, action: "memory.archive", target: b.id, payload: { beforeStatus: b.status } });
-      mergedMemoryId = a.id;
-      break;
+      inverse.merged = { id: a.id, content: a.content, keywords: a.keywords };
+      const r = reviseMemory(env, a.id, { content, keywords: extractKeywords(content) }, actor, a.updatedAt);
+      if (!r.ok) throw new Error("merge revise failed: " + (r.code ?? "unknown"));
     }
-
-    case "complement":
-      break;
-
-    case "ignore":
-      break;
+    archiveMemory(env, loser.id, actor);
   }
 
-  env.db
+  const result = env.db
     .prepare(`
       UPDATE memory_conflicts
       SET status = ?, resolution = ?, resolved_at = ?, resolved_by = ?
-      WHERE id = ?
+      WHERE id = ? AND status = 'pending'
     `)
     .run(
       resolution === "ignore" ? "ignored" : "resolved",
@@ -337,6 +337,9 @@ export function resolveMemoryConflict(
       conflictId,
     );
 
+  const stamp = memoryConflictStamp(env, conflictId, inverse);
+  if (!result.changes || !stamp) throw new Error("conflict changed during resolution");
+  appendUndo(env, { actor, action: "memoryConflict.resolve", target: String(conflictId), payload: { inverse, stamp } });
   return mergedMemoryId;
 }
 

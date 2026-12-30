@@ -26,8 +26,8 @@ export const DEFAULT_INTENT_RULES: IntentRule[] = [
 ];
 
 export const DEFAULT_INTENT: IntentConfig = {
-  enabled: false,
-  factor: 1.35,
+  enabled: true,
+  factor: 1.05,
   rules: DEFAULT_INTENT_RULES.map((r) => ({ ...r, words: [...r.words] })),
 };
 
@@ -36,7 +36,7 @@ export interface EmotionConfig {
   flashArousal: number;
   dailyFlashCap: number;
   factor: number;
-  /** 情绪残响地板（默认关；依赖 emotion.enabled） */
+  /** 情绪残响地板（依赖 emotion.enabled） */
   residue?: ResidueConfig;
 }
 
@@ -48,9 +48,9 @@ export interface ResidueConfig {
   minValence: number;
 }
 
-export const DEFAULT_RESIDUE: ResidueConfig = { enabled: false, floor: 0.55, minValence: 0.5 };
+export const DEFAULT_RESIDUE: ResidueConfig = { enabled: true, floor: 0.55, minValence: 0.5 };
 
-export const DEFAULT_EMOTION: EmotionConfig = { enabled: false, flashArousal: 0.7, dailyFlashCap: 5, factor: 1.45, residue: { ...DEFAULT_RESIDUE } };
+export const DEFAULT_EMOTION: EmotionConfig = { enabled: true, flashArousal: 0.7, dailyFlashCap: 5, factor: 1.45, residue: { ...DEFAULT_RESIDUE } };
 
 /**
  * 强情绪条目（|valence| ≥ minValence 或 flash）的时间衰减地板。

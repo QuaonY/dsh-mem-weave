@@ -121,6 +121,24 @@ describe("local preference capture", () => {
     }
     expect(service().listMemory({})).toHaveLength(2);
   });
+  it('混合喜恶不拆成正向偏好，也不覆盖已确认的喜好', async () => {
+    await send([user('我喜欢咖啡')]);
+    for (const text of ['我喜欢咖啡但讨厌奶茶', '我喜欢红茶却反感绿茶', '我偏爱骑行也讨厌跑步', '请记住：我喜欢画画；我喜欢咖啡但讨厌奶茶']) {
+      await send([user(text)]);
+    }
+    expect(service().listMemory({ level: 'user' }).map(e => e.content)).toEqual(['用户喜欢：咖啡']);
+    expect(service().listCandidates('pending')).toHaveLength(0);
+  });
+
+  it('词内的和、与不拆分，独立连词仍拆分，撤回只影响指定对象', async () => {
+    await send([user('我喜欢参与开源和温和的音乐')]);
+    await send([user('我喜欢骑行与观鸟')]);
+    const active = () => service().listMemory({ level: 'user', status: 'active' }).map(e => e.content).sort();
+    expect(active()).toEqual(['用户喜欢：参与开源', '用户喜欢：温和的音乐', '用户喜欢：骑行', '用户喜欢：观鸟'].sort());
+    await send([user('请撤回我喜欢参与开源')]);
+    expect(active()).toEqual(['用户喜欢：温和的音乐', '用户喜欢：骑行', '用户喜欢：观鸟'].sort());
+  });
+
   it("开放对象列表按对象去重，重投、手动编辑与其他喜好互不影响", async () => {
     const first = { ...user("我一直很喜欢观星、攀岩和手冲咖啡"), id: "likes" };
     await send([first]);

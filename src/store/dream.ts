@@ -1,3 +1,5 @@
+import { bindSummary, eligible } from './derived';
+import { getStoredMemory } from './dao';
 /**
  * 忆织 MemWeave —— dream 收梭管线
  * 三步：① valid_to 过期 → stale（待人确认归档）
@@ -283,7 +285,7 @@ function collect(env: WeaveEnv, now: number, coldMs: number): Collected {
         continue;
       }
       const foldable =
-        e.status === "active" &&
+        eligible(e, now) &&
         e.level !== "rules" &&
         e.level !== "soul" &&
         e.level !== "user" &&
@@ -324,6 +326,13 @@ function foldInto(env: WeaveEnv, members: MemoryEntry[], title: string, project:
 }
 
 function writeFold(env: WeaveEnv, members: MemoryEntry[], title: string, project: string | null, actor: string, now: number): string {
+  // Re-read under the fold savepoint; the earlier collection is not a write snapshot.
+  members = members.map(old => {
+    const e = getStoredMemory(env, old.id);
+    if (!e || !eligible(e) || e.content !== old.content || e.project !== old.project || e.updatedAt !== old.updatedAt)
+      throw new Error("fold source changed");
+    return e;
+  });
   const body = members
     .map((e) => "- [" + e.id + "] " + e.content)
     .join("\n")
@@ -357,6 +366,9 @@ function writeFold(env: WeaveEnv, members: MemoryEntry[], title: string, project
     memberIds.push(e.id);
   }
   // 撤销留痕：冷合并可回滚（撤摘要 + 还原成员）
+  const archived = memberIds.map(id => getStoredMemory(env, id)!);
+  if (!archived.every(e => e?.status === 'archived')) throw new Error('incomplete fold');
+  bindSummary(env, topicId, archived);
   const version = groupVersion(env, [topicId, ...memberIds]);
   appendUndo(env, { actor, action: "dream.merge", target: topicId, payload: { summaryId: topicId, memberIds, version } });
   addAudit(env, {

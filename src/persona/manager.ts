@@ -23,19 +23,8 @@ export class PersonaManager {
     sessionId: string,
     globalPersona: PersonaConfig
   ): PersonaConfig {
-    if (!this.config.enabled) {
-      return globalPersona;
-    }
-
-    const sessionPersona = getSessionPersona(env, sessionId);
-    if (!sessionPersona || !sessionPersona.enabled) {
-      return globalPersona;
-    }
-
-    // 检查是否过期
-    if (this.isExpired(sessionPersona.updatedAt)) {
-      return globalPersona;
-    }
+    const { sessionPersona } = this.resolve(env, sessionId);
+    if (!sessionPersona) return globalPersona;
 
     // 合并覆盖
     return this.applyOverrides(globalPersona, sessionPersona.overrides);
@@ -89,13 +78,12 @@ export class PersonaManager {
     return merged;
   }
 
-  /**
-   * 检查会话 persona 是否过期
-   */
-  private isExpired(updatedAt: number): boolean {
-    const now = Date.now();
-    const ageMs = now - updatedAt;
-    const ttlMs = this.config.defaultTTL * 1000;
-    return ageMs > ttlMs;
+  /** 管理和注入共享有效期；失效只返回状态，不暴露旧覆盖。 */
+  resolve(env: WeaveEnv, sessionId: string) {
+    const row = this.config.enabled && getSessionPersona(env, sessionId);
+    if (!row || !row.enabled) return { sessionPersona: null, expired: false };
+    const expiresAt = row.updatedAt + this.config.defaultTTL * 1000;
+    const expired = Date.now() >= expiresAt;
+    return { sessionPersona: expired ? null : row, expired, expiresAt };
   }
 }

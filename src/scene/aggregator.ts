@@ -171,7 +171,7 @@ export class SceneAggregator {
     topic: string | null,
     entries: MemoryEntry[]
   ): SceneCandidate {
-    const entryIds = entries.map((e) => e.id);
+    const entryIds = entries.slice(0, this.config.maxEntries).map((e) => e.id);
     const suggestedType = this.suggestType(project, topic, entries);
     const score = this.calculateScore(entries);
 
@@ -231,15 +231,15 @@ export class SceneAggregator {
    * 更新场景
    */
   private updateScene(scene: SceneBlock, candidate: SceneCandidate): SceneBlock {
-    // 合并 entryIds
-    const entryIds = Array.from(new Set([...scene.entryIds, ...candidate.entryIds]));
-
-    // 限制数量
-    const limitedIds = entryIds.slice(0, this.config.maxEntries);
-
     return {
       ...scene,
-      entryIds: limitedIds,
+      title: this.generateTitle(candidate),
+      entryIds: candidate.entryIds,
+      summary: this.generateSummary(candidate),
+      keywords: this.extractKeywords(candidate),
+      type: candidate.suggestedType,
+      confidence: this.calculateConfidence(candidate),
+      status: 'active',
       updatedAt: Date.now(),
       lastAccessedAt: Date.now(),
     };

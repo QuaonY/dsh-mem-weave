@@ -21,8 +21,6 @@ import {
 } from "../core/score";
 import {
   DEFAULT_PROMISE,
-  isPending,
-  PROMISE_DUE_REASON,
   type PromiseConfig,
 } from "../core/promise";
 import { safeZone } from "../core/localdate";
@@ -34,15 +32,10 @@ import {
 import { DEFAULT_SEARCH_TERMS, type SearchTermsConfig } from "../core/terms";
 import {
   DEFAULT_GROUP_DISTILL,
-  DISTILL_CAND_REASON,
-  groupMembers,
-  landDistill,
   undoDistill,
-  type DistillUndo,
   type GroupDistillConfig,
 } from "../store/distill-queue";
-import { getDistillGroup, setDistillStatus } from "../store/dao";
-import type { ProfileConfig } from "../profile/types";
+import { normalizeProfileConfig, type ProfileConfig } from "../profile/types";
 // 隐私保护
 import type { PrivacyConfig } from "../privacy/types";
 import { DEFAULT_PRIVACY_CONFIG } from "../privacy/types";
@@ -57,13 +50,13 @@ import type { BackupConfig, BackupOptions, BackupResult, BackupInfo, RestoreOpti
 import { DEFAULT_BACKUP_CONFIG } from "../backup/types";
 import { BackupManager } from "../backup/manager";
 
-/** 待整理队列。默认只提示、不自己开始（F1） */
+/** 全局待整理队列：允许会话空闲时主动处理 */
 export interface CurateConfig {
   enabled: boolean;
   autoProcess: boolean;
   promptOncePerDay: boolean;
 }
-export const DEFAULT_CURATE: CurateConfig = { enabled: true, autoProcess: false, promptOncePerDay: true };
+export const DEFAULT_CURATE: CurateConfig = { enabled: true, autoProcess: true, promptOncePerDay: true };
 import type { PromiseState } from "../core/types";
 import {
   DEFAULT_AUTOLINK,
@@ -79,7 +72,6 @@ import {
   LEVEL_ORDER,
   type Actor,
   type BudgetConfig,
-  type EntryStatus,
   type ErrCode,
   type Level,
   type MemoryEntry,
@@ -89,18 +81,13 @@ import {
   type Verdict,
 } from "../core/types";
 import type { WeaveEnv } from "../store/db";
+import { exportHistory } from "../store/history";
 import { ensureSchema } from "../store/migrate";
 import { type LeaseGuard } from "../store/lease";
 import {
   addAudit,
-  appendUndo,
-  countByLevel,
-  decideCandidate,
   defaultPersona,
-  findScopedByHash,
   findConflictingSemanticKey,
-  forgetMemory,
-  getCandidate,
   getInjectState,
   getLedger,
   listLedgerSessions,
@@ -109,15 +96,12 @@ import {
   getPersona,
   existingRevision,
   insertCandidate as insertCandidateRow,
-  insertMemory,
   listCandidates,
   listConflicts,
   listMemory,
   listPersonaHistory,
   newId,
   queryAudit,
-  resolveConflict,
-  reviseMemory,
   updatePersona,
   type AuditRow,
   type CandidateRow,
@@ -127,9 +111,12 @@ import {
   type PersonaHistoryRow,
   type UndoRow,
 } from "../store/dao";
-import { preferenceItem, sameValidity, similar, scanSensitiveContent, MAX_CONTENT, type WriteInput, type WriteOutcome } from "../store/govern";
+import { exportMemories, importScan, importRun, rollbackImport } from "./backup/import";
+import { similar, type WriteInput, type WriteOutcome } from "../store/govern";
 import {
   clearMirror,
+  renderLine,
+  renderPersonaLines,
   rebuildMirror,
   type MirrorConfigLike,
   type MirrorReport,
@@ -143,18 +130,13 @@ import {
   type QuoteHit,
   type QuoteSyncReport,
 } from "../store/quote";
-import { CONTRACT_ID_PREFIX, CONTRACT_TEXT_MAX, PROMOTION_REASON } from "../store/promote";
-import { REVIEW_REASON } from "../store/review";
 import { DEFAULT_EMOTION, DEFAULT_INTENT, detectIntent, residueFloor, type EmotionConfig, type IntentConfig } from "../core/intent";
 import {
-  ARCHIVE_REASON,
-  CORE_REASON,
   DEFAULT_BOOST,
   DEFAULT_CORECALL,
   DEFAULT_DISTILL,
   DEFAULT_MAX_CANDIDATES,
   DEFAULT_STALE_ASK_DAYS,
-  linkHealth,
   undoDreamC,
   type BoostConfig,
   type CoRecallConfig,
@@ -166,21 +148,18 @@ import { OffloadManager, DEFAULT_OFFLOAD_CONFIG, type OffloadConfig } from "../o
 import { SceneManager, DEFAULT_SCENE_CONFIG, type SceneAggregationConfig } from "../scene";
 // 多模型 Persona
 import {
-  PersonaManager,
   DEFAULT_MULTI_PERSONA_CONFIG,
-  clearSessionPersona as clearSessionPersonaStorage,
-  getSessionPersona as getSessionPersonaStorage,
-  setSessionPersona as setSessionPersonaStorage,
   type MultiPersonaConfig,
   type SessionPersona,
   type SessionPersonaOverrides,
 } from "../persona";
 // 向量后端与可选依赖改为静态导入 / 统一加载器
+import { vectorWrite, matchesProvider } from "../store/vector-generation";
 import {
-  clearAllVectors,
+  beginRebuild,
   clearAllVectorsAsync,
   detectBestBackend,
-  enqueueEmbedding,
+  getVectorGeneration,
   getEmbeddingConfig as getEmbeddingConfigStore,
   getEmbeddingProvider as getEmbeddingProviderStore,
   getSqliteVecSource,
@@ -206,6 +185,7 @@ import {
   createLocalHashEmbeddingProvider,
   discoverEmbeddingConfig,
   embeddingDiscoveryEnabled,
+  isLoopbackEmbeddingUrl,
   LOCAL_HASH_DIMENSIONS,
   LOCAL_HASH_MODEL,
   LOCAL_HASH_PROVIDER,
@@ -219,18 +199,18 @@ import {
   createLocalModelEmbeddingProvider,
   getLocalModel,
   localModelReady,
+  LOCAL_MODELS,
   LOCAL_MODEL_DIMENSIONS,
   LOCAL_MODEL_ID,
   LOCAL_MODEL_PROVIDER,
 } from "../store/local-model";
 
 /** 接受后要真正写进记忆的 L2 写入候选（把关分流过来的） */
-const WRITE_REASONS = new Set(["strict-mode-need-human", "level-need-confirm", "delete-nature", "auto-accept-off", "distill-rules"]);
+import { CandidateDecisions } from "./govern/candidates";
 import { bumpRelation as bumpRelationStore, type RelationPatch, type RelationResult } from "../store/relation";
-import { conflictStamp } from "./conflict-stamp";
 import { LAYER_TABLES, SCHEMA_VERSION } from "../store/schema";
-import { runHealthCheck, type HealthReport } from "../store/health";
-import { getQueueDetail, getQueueStats, type QueueDetail, type QueueStats } from "../store/queue-monitor";
+import type { HealthReport } from "../store/health";
+import type { QueueDetail, QueueStats } from "../store/queue-monitor";
 import { getMemoryDetail, type MemoryDetail } from "../store/evidence-tracker";
 // 召回实现搬到 ./recall（纯搬迁，行为不变），这里继续对外导出同一组符号
 import {
@@ -302,8 +282,6 @@ import {
 import {
   annotate as writeAnnotate,
   archive as writeArchive,
-  archiveInTransaction,
-  reviseInTransaction,
   forget as writeForget,
   remember as writeRemember,
   restore as writeRestore,
@@ -317,7 +295,14 @@ import {
   undoList as writeUndoList,
   type WriteHost,
 } from "./write";
-import { BUILTIN_PREFIX, BUILTIN_PRESETS } from "../presets";
+import * as presets from "./persona-presets";
+export { sanitizePresetPayload } from "./persona-presets";
+import { SessionPersonas } from "./session-personas";
+import { MemoryActivity } from "./memory-activity";
+import * as background from "./background-lease";
+import * as diagnostics from "./diagnostics";
+import type { StatusReport } from "./diagnostics";
+export type { StatusReport } from "./diagnostics";
 
 export interface WeaveConfig {
   dataDir: string;
@@ -441,7 +426,7 @@ export function defaultConfig(dataDir: string): WeaveConfig {
     dataDir,
     promptLang: "zh",
     strict: false,
-    quote: { enabled: false, indexDays: 90 },
+    quote: { enabled: true, indexDays: 90 },
     mirror: {
       enabled: true,
       rebuildDebounceMs: 60000,
@@ -458,9 +443,9 @@ export function defaultConfig(dataDir: string): WeaveConfig {
       maxFailures: 3,
     },
     budget: { ...DEFAULT_BUDGET },
-    memory: { hitTopK: 5 },
+    memory: { hitTopK: DEFAULT_BUDGET.recallMaxItems },
     recall: {
-      routes: ["keyword", "link"],
+      routes: ["keyword", "link", "semantic"],
       rrfK: 60,
       weights: { keyword: 1.0, semantic: 0.8, link: 0.5 },
       // 0.5 是给 OpenAI 这类大模型的；bge-small-zh 这类 512 维小模型相关度普遍低一截
@@ -514,6 +499,7 @@ export function defaultConfig(dataDir: string): WeaveConfig {
       candidateKeepDays: 90,
       conflictKeepDays: 90,
     },
+    profile: normalizeProfileConfig(undefined),
     offload: { ...DEFAULT_OFFLOAD_CONFIG },
     scene: { ...DEFAULT_SCENE_CONFIG },
     multiPersona: { ...DEFAULT_MULTI_PERSONA_CONFIG },
@@ -524,126 +510,6 @@ export function defaultConfig(dataDir: string): WeaveConfig {
 }
 
 /** 硬规则：预设卡导出永远不含记忆类数据 */
-const PRESET_FORBIDDEN_KEYS = ["memory", "memories", "candidates", "conflicts", "entries", "audit", "ledger"];
-
-export function sanitizePresetPayload(payload: PersonaConfig): PersonaConfig {
-  const out: Record<string, unknown> = { ...(payload as Record<string, unknown>) };
-  for (const k of PRESET_FORBIDDEN_KEYS) delete out[k];
-  return out as PersonaConfig;
-}
-
-const VALID_LEVELS = new Set<string>(LEVEL_ORDER);
-
-
-/** 导入条目分类：可入库 / 重复跳过 / 语义键冲突不并入 / 非法跳过 */
-function importScope(e: MemoryEntry): string {
-  return JSON.stringify([e.level, e.project?.trim() ?? "", e.section?.trim() ?? "", e.semanticKey?.trim() ?? ""]);
-}
-
-function importClassifier(env: WeaveEnv) {
-  const seen = new Map<string, Map<string, number | null>>();
-  return (entry: MemoryEntry) => {
-    const kind = classifyImportEntry(env, entry);
-    if (kind !== "ok") return kind;
-    const scope = importScope(entry);
-    const item = preferenceItem(entry);
-    const key = item ? `item:${item}` : `hash:${contentHash(entry.content)}`;
-    const expiry = entry.validTo ?? null;
-    const prior = seen.get(scope);
-    if (prior?.has(key)) return prior.get(key) === expiry ? "dup" : "conflict";
-    if (prior && entry.semanticKey) {
-      const [firstKey, firstExpiry] = prior.entries().next().value!;
-      if (!item || !firstKey.startsWith("item:") || firstExpiry !== expiry) return "conflict";
-    }
-    if (prior) prior.set(key, expiry);
-    else seen.set(scope, new Map([[key, expiry]]));
-    return "ok";
-  };
-}
-
-function classifyImportEntry(
-  env: WeaveEnv,
-  e: MemoryEntry | null | undefined,
-): "ok" | "dup" | "conflict" | "invalid" {
-  if (!e || typeof e.content !== "string" || e.content.trim().length === 0 || e.content.trim().length > MAX_CONTENT) return "invalid";
-  if (!VALID_LEVELS.has(e.level) || scanSensitiveContent(e.content)) return "invalid";
-  const hash = contentHash(e.content);
-  const existing = findScopedByHash(env, hash, e);
-  if (existing) return existing.validTo === (e.validTo ?? null) ? "dup" : "conflict";
-  if (e.semanticKey) {
-    const item = preferenceItem(e);
-    for (const prior of findConflictingSemanticKey(env, e.semanticKey.trim(), e)) {
-      const other = preferenceItem(prior);
-      if (!item || !other || prior.validTo !== (e.validTo ?? null)) return "conflict";
-      if (item === other) return "dup";
-    }
-  }
-  return "ok";
-}
-
-// 扩展诊断信息
-export interface StatusReport {
-  plugin: string;
-  dataDir: string;
-  dbFile: string;
-  readonly: boolean;
-  schemaVersion: number;
-  personaVersion: number;
-  counts: Record<Level, number>;
-  total: number;
-  candidatesPending: number;
-  conflictsOpen: number;
-  strict: boolean;
-  paused: boolean;
-  pauseReason: string;
-  dataDirSource: "config" | "pointer" | "default";
-  sectionRegistered: boolean;
-  sectionNames: string[];
-  lastReloadAt?: number;
-  // 向量后端状态
-  vectorBackend: "sqlite-vec" | "vectra" | "builtin" | "disabled";
-  /** sqlite-vec 来自包内二进制还是 npm 可选依赖；没生效时为 null */
-  sqliteVecSource?: "bundled" | "npm" | null;
-  vectorStats?: {
-    indexed: number;
-    pending: number;
-    failed: number;
-    totalActive: number;
-    /** 维度与当前模型不符的旧向量（切模型后需要重建） */
-    stale?: number;
-  };
-  // embedding 配置
-  embeddingConfig?: {
-    provider: string | null;
-    model: string | null;
-    dimensions: number;
-    updatedAt: number | null;
-  } | null;
-  /** 注入的 provider（与 DB 配置分开：配置 ≠ 真的注入成功） */
-  embeddingProvider?: { provider: string; model: string; dimensions: number } | null;
-  /** 语义路当前是否真的会参与召回，以及不参与的原因 */
-  vectorRoute?: { enabled: boolean; reason: "ready" | "no-provider" | "no-backend" | "not-configured" | "disabled" };
-  /** 自动发现（本机 → 云）进行到哪一步；失败时带原因 */
-  embeddingDiscovery?: {
-    status: "pending" | "found" | "none" | "failed";
-    message?: string;
-    source?: string;
-  } | null;
-  /**
-   * 设置页「保存并测试」表单的预填值。
-   * apiKey 只报有无，绝不回显 —— 状态接口对 agent 可读。
-   */
-  embeddingSettings?: {
-    enabled: boolean;
-    provider: string | null;
-    baseUrl: string;
-    model: string;
-    dimensions: number | null;
-    hasApiKey: boolean;
-    timeoutMs: number;
-  } | null;
-}
-
 export class WeaveService {
   readonly env: WeaveEnv;
   config: WeaveConfig;
@@ -687,7 +553,7 @@ export class WeaveService {
   /** 场景块管理器 */
   private sceneManager: SceneManager | null = null;
   /** Persona 管理器 */
-  private personaManager: PersonaManager | null = null;
+  private readonly sessionPersonas = new SessionPersonas();
   /** 敏感信息检测器 */
   private sensitivityDetector: SensitivityDetector | null = null;
   /** 冲突检测器 */
@@ -707,21 +573,34 @@ export class WeaveService {
     });
     return this.logger;
   }
-  /** 每会话轮次计数（进程内；co-session 相邻轮与 recall_log 分组用） */
-  private turnBySession = new Map<string, number>();
+  // null 表示该会话本轮因暂停跳过，不能回退到持久化的上次注入。
+  private readonly badgeTurns = new Map<string, number | null>();
 
-  beginTurn(sessionId: string): number {
-    const n = (this.turnBySession.get(sessionId) ?? 0) + 1;
-    this.turnBySession.set(sessionId, n);
-    if (this.turnBySession.size > 500) {
-      const first = this.turnBySession.keys().next().value;
-      if (first !== undefined && first !== sessionId) this.turnBySession.delete(first);
-    }
-    return n;
+  skippedInjection(sessionId: string): boolean {
+    return this.badgeTurns.get(sessionId) === null;
+  }
+
+  badgeChars(sessionId: string): number | undefined {
+    if (!sessionId || this.skippedInjection(sessionId)) return undefined;
+    return this.badgeTurns.get(sessionId) ?? this.injectState(sessionId)?.injectChars;
+  }
+
+  recordBadgeChars(sessionId: string, chars: number | null): void {
+    this.badgeTurns.delete(sessionId);
+    this.badgeTurns.set(sessionId, chars);
+    if (this.badgeTurns.size > 500) this.badgeTurns.delete(this.badgeTurns.keys().next().value!);
+  }
+
+  beginTurn(sessionId: string, hostTurn?: number, step?: number): number {
+    return this.renderState.beginTurn(sessionId, hostTurn, step);
+  }
+
+  recentWriteItems(sessionId: string): number {
+    return this.renderState.recentWriteItems(sessionId);
   }
 
   currentTurn(sessionId: string): number | undefined {
-    return this.turnBySession.get(sessionId);
+    return this.renderState.currentTurn(sessionId);
   }
 
   constructor(env: WeaveEnv, config: WeaveConfig) {
@@ -730,6 +609,7 @@ export class WeaveService {
     // 在入口归一化一次，之后所有召回路径都读 this.config，不再各自兜底。
     this.config = {
       ...config,
+      profile: normalizeProfileConfig(config.profile),
       lifecycle: {
         ...config.lifecycle,
         halfLifeDays: normalizeHalfLife(config.lifecycle?.halfLifeDays),
@@ -742,7 +622,7 @@ export class WeaveService {
     }
     // 初始化场景块管理器
     if (config.scene?.enabled) {
-      this.sceneManager = new SceneManager(env.dataDir, config.scene);
+      this.sceneManager = new SceneManager(env.dataDir, config.scene, env);
     }
     // 初始化 persona 管理器（改配置后由 syncMultiPersona 同步，不必重启）
     this.syncMultiPersona();
@@ -762,102 +642,13 @@ export class WeaveService {
 
   /** 插件启动时体检一次关联网（只读库跳过；失败不阻塞） */
   startupLinkHealth(): void {
-    if (this.env.readonly) return;
-    try {
-      linkHealth(this.env, "dream");
-    } catch {
-
-    }
+    return diagnostics.startupLinkHealth(this.env);
   }
 
   // ---------- 状态 ----------
 
   status(): StatusReport {
-    const counts = countByLevel(this.env);
-    const total = LEVEL_ORDER.reduce((s, l) => s + counts[l], 0);
-    
-    // 获取向量后端状态
-    let vectorBackend: "sqlite-vec" | "vectra" | "builtin" | "disabled" = "disabled";
-    let vectorStats: {
-      indexed: number;
-      pending: number;
-      failed: number;
-      totalActive: number;
-      stale?: number;
-    } | undefined;
-    try {
-      vectorBackend = getVectorBackend(this.env);
-      const stats = getVectorStats(this.env);
-      vectorStats = {
-        indexed: stats.indexed,
-        pending: stats.pending,
-        failed: stats.failed,
-        totalActive: stats.totalActive,
-        stale: stats.stale,
-      };
-    } catch {
-      // 向量表尚未创建（旧库 / 只读库）时按 disabled 展示
-    }
-    
-    // 获取 embedding 配置
-    let embeddingConfig: { provider: string | null; model: string | null; dimensions: number; updatedAt: number | null } | null = null;
-    try {
-      embeddingConfig = getEmbeddingConfigStore(this.env);
-    } catch {
-      // 配置表不存在时为 null
-    }
-
-    // 注入的 provider 与语义路状态
-    const injected = getEmbeddingProviderStore();
-    const route = this.vectorRouteState();
-    // 设置页要预填「保存并测试」的表单；密钥只报有没有，不回显值
-    const embCfg = this.config.embedding;
-    
-    return {
-      plugin: "dsh-mem-weave",
-      dataDir: this.env.dataDir,
-      dbFile: this.env.dataDir + "/memweave.db",
-      readonly: this.env.readonly,
-      schemaVersion: SCHEMA_VERSION,
-      personaVersion: getPersona(this.env).version,
-      counts,
-      total,
-      candidatesPending: listCandidates(this.env, "pending").length,
-      conflictsOpen: listConflicts(this.env, "open").length,
-      strict: getPersona(this.env).config.strict === true,
-      // 诊断信息
-      paused: this.paused,
-      pauseReason: this.pauseReason,
-      dataDirSource: this.dataDirSource,
-      sectionRegistered: this.sectionNames.length > 0,
-      sectionNames: this.sectionNames,
-      lastReloadAt: this.lastReloadAt || undefined,
-      // 向量后端
-      vectorBackend,
-      // 包内自带的 sqlite-vec 生效时，设置页要能区分「自带的」和「自己装的」
-      sqliteVecSource: getSqliteVecSource(),
-      vectorStats,
-      // embedding 配置
-      embeddingConfig,
-      embeddingProvider: injected
-        ? { provider: injected.provider, model: injected.model, dimensions: injected.dimensions }
-        : null,
-      vectorRoute: route,
-      // 自动发现（本机 → 云）进行到哪一步；设置页据此解释「为什么现在是关键词」
-      embeddingDiscovery: this.embeddingDiscoveryStatus,
-      // 设置页「保存并测试」表单的预填值（apiKey 只报有无，不回显）
-      embeddingSettings: embCfg
-        ? {
-            enabled: embCfg.enabled !== false,
-            provider: embCfg.provider ?? null,
-            baseUrl: String(embCfg.baseUrl ?? ""),
-            model: String(embCfg.model ?? ""),
-            dimensions: Number.isFinite(Number(embCfg.dimensions)) ? Number(embCfg.dimensions) : null,
-            hasApiKey: Boolean(embCfg.apiKey),
-            timeoutMs: embCfg.timeoutMs ?? 10000,
-          }
-        : null,
-    };
+    return diagnostics.status(this, () => this.vectorRouteState(), this.embeddingDiscoveryStatus);
   }
 
   /**
@@ -899,14 +690,8 @@ export class WeaveService {
   /**
    * 获取带会话覆盖的 persona 配置
    */
-  getPersonaForSession(sessionId?: string): PersonaConfig {
-    const global = this.persona().config;
-    
-    if (!sessionId || !this.personaManager) {
-      return global;
-    }
-
-    return this.personaManager.mergePersona(this.env, sessionId, global);
+  getPersonaForSession(sessionId?: string, base?: PersonaConfig): PersonaConfig {
+    return this.sessionPersonas.getPersonaForSession(this, sessionId, base);
   }
 
   /** persona 版本历史（版本页：列表 + 前端 diff + 回滚） */
@@ -1168,21 +953,38 @@ export class WeaveService {
     a: { groupId: string; summary?: string; keywords?: string[]; searchTerms?: unknown; skip?: boolean },
     actor: string,
   ): Promise<{ ok: boolean; code?: ErrCode; message?: string; id?: string; verdict?: string; candidateId?: string; coverage?: number; undoId?: string; warn?: string }> {
-    return dreamSubmitDistill(
-      {
+    const finish = a.skip ? undefined : this.activity.begin();
+    let success: boolean | "checked" | "pending" = false;
+    try {
+      const result = await dreamSubmitDistill({
         env: this.env,
         config: this.config,
         writeHost: this.writeDeps(),
         termsSensitive: () => this.termsSensitive(),
         scheduleMirror: () => this.scheduleMirror(),
-      },
-      a,
-      actor,
-    );
+      }, a, actor);
+      success = !result.ok ? false : result.verdict === "skipped" ? "checked" : result.verdict === "pending" ? "pending" : true;
+      return result;
+    } finally { finish?.(success); }
   }
 
-  /** 归纳正文照常过四级把关写入；通过（accepted / merged）后落地成员归档与边 */
+  readonly activity = new MemoryActivity();
+  private organizing = false;
 
+  async organizeAfterTurn(): Promise<void> {
+    if (this.organizing || this.paused || this.env.readonly || !this.getEmbeddingProvider() ||
+        !this.canRunBackground() || !this.getVectorQueueStatus().pending) return;
+    this.organizing = true;
+    const finish = this.activity.begin();
+    let success: boolean | "checked" = false;
+    try {
+      const stats = await this.pumpVectorQueue(1);
+      success = stats.failed ? false : stats.succeeded ? true : "checked";
+    } finally {
+      this.organizing = false;
+      finish(success);
+    }
+  }
 
   private curateSnap = new CuratePrompter();
 
@@ -1485,12 +1287,20 @@ export class WeaveService {
     if (!queryEmbedding) return this.recall(query, opts);
 
     try {
-      const hits = await recallEntriesAsync(this.env, query, {
+      const lookup = (embedding: Float32Array) => provider !== getEmbeddingProviderStore() || !matchesProvider(this.env, provider) ? [] : recallEntriesAsync(this.env, query, {
         ...this.recallConfig(opts),
         routes: routes.includes("semantic") ? routes : [...routes, "semantic"],
-        queryEmbedding,
+        queryEmbedding: embedding,
         vector: { enabled: true, minScore: this.config.recall.semanticMinScore ?? 0.42 },
       });
+      let hits = await lookup(queryEmbedding);
+      if (!hits.length && provider.provider === LOCAL_MODEL_PROVIDER && provider.model === "bge-small-zh-v1.5") {
+        const compact = query.trim().replace(/[？?]$/, "").replace(/(?:是什么|是啥)$/, "").replace(/怎样|如何/, "").trim();
+        if (compact.length >= 4 && compact !== query.trim().replace(/[？?]$/, "") && !/[不没无非否禁]|\d/.test(query)) {
+          const retry = await provider.generate(compact);
+          if (retry.length === provider.dimensions) hits = await lookup(retry);
+        }
+      }
       return this.sanitizeHits(hits);
     } catch (e) {
       this.logger?.warn?.("[Recall] semantic route failed, falling back: " + String(e));
@@ -1500,182 +1310,16 @@ export class WeaveService {
 
   // ---------- 治理 ----------
 
+  private candidateDecisions() {
+    return new CandidateDecisions(this.writeDeps(), () => this.reloadPersona());
+  }
+
   listCandidates(verdict?: Verdict): CandidateRow[] {
-    return listCandidates(this.env, verdict);
+    return this.candidateDecisions().listCandidates(verdict);
   }
 
-  /**
-   * 候选裁决。晋升候选（reason=contract-promotion）被接受时
-   * 只有人可以写 persona.contracts，版本 +1，记审计。
-   */
-  async decideCandidate(
-    id: string,
-    verdict: Verdict,
-    actor: string,
-    targetId?: string,
-  ): Promise<{ ok: boolean; code?: ErrCode; message?: string; promoted?: boolean; version?: number }> {
-    type Result = { ok: boolean; code?: ErrCode; message?: string; promoted?: boolean; version?: number };
-    class Rejected extends Error {
-      constructor(readonly result: Result) { super(result.message); }
-    }
-    let reload = false;
-    const result = await this.env.withWrite<Result>(() => {
-      const cand = getCandidate(this.env, id);
-      if (!cand || cand.verdict !== "pending") return { ok: false, code: "E_VALID", message: "candidate is not pending" };
-      if (actor !== "human") return { ok: false, code: "E_PERM", message: "candidate decision requires human review" };
-      if (verdict !== "accepted" && verdict !== "rejected" && verdict !== "merged") return { ok: false, code: "E_VALID" };
-      if (verdict === "merged" && (!targetId || !getMemory(this.env, targetId))) return { ok: false, code: "E_VALID", message: "merge target not found" };
-      // 先关当前候选，避免约定结算把本条再拒绝一次。动作失败必须抛出以回滚裁决和审计。
-      const decision = decideCandidate(this.env, id, verdict, actor, verdict === "merged" ? targetId : undefined);
-      if (!decision.ok) throw new Rejected(decision);
-      if (verdict === "merged") return decision;
-      const applied = this.applyCandidate(cand, verdict, actor);
-      if (!applied.ok) throw new Rejected(applied);
-      reload = applied.version !== undefined;
-      if (verdict === "accepted" && cand.reason !== REVIEW_REASON && cand.reason !== PROMISE_DUE_REASON) {
-        try { bumpRelationStore(this.env, { trustDelta: 0.05 }, actor); } catch { /* 关系联动不影响裁决 */ }
-      }
-      return applied;
-    }).catch((e): Result => e instanceof Rejected ? e.result : { ok: false, code: "E_DB", message: String(e) });
-    if (result.ok) {
-      this.scheduleMirror();
-      if (reload) this.reloadPersona();
-    }
-    return result;
-  }
-
-  /** 与候选终态同一同步事务，不在这里嵌套 withWrite。 */
-  private applyCandidate(
-    cand: CandidateRow,
-    verdict: "accepted" | "rejected",
-    actor: string,
-  ): { ok: boolean; code?: ErrCode; message?: string; promoted?: boolean; version?: number } {
-    if (verdict === "accepted" && (cand.reason === "revise-need-human" || cand.reason === "merge-with-new-info")) {
-      const target = cand.mergedInto && getMemory(this.env, cand.mergedInto);
-      if (!target || target.level !== cand.level || !cand.patch) return { ok: false, code: "E_VALID", message: "invalid revision proposal" };
-      const { updatedAt, hash, ...patch } = cand.patch;
-      if ((hash && hash !== contentHash(target.content)) || (updatedAt === undefined && target.updatedAt > cand.createdAt)) {
-        return { ok: false, code: "E_CAS", message: "revision target changed" };
-      }
-      return reviseInTransaction(this.writeDeps(), target.id, patch, actor, updatedAt);
-    }
-    if (verdict === "accepted" && (cand.reason === REVIEW_REASON || cand.reason === PROMOTION_REASON)) {
-      const contracts = (this.persona().config.contracts ?? []).filter(Boolean);
-      if (cand.reason === REVIEW_REASON) {
-        if (!contracts.some(c => c.id === cand.mergedInto && c.on)) return { ok: true };
-        return updatePersona(this.env, { contracts: contracts.map(c => c.id === cand.mergedInto ? { ...c, on: false } : c) }, actor);
-      }
-      const cid = CONTRACT_ID_PREFIX + (cand.mergedInto ?? cand.id);
-      if (contracts.some(c => c.id === cid)) return { ok: true };
-      if (contracts.length >= 40) return { ok: false, code: "E_VALID", message: "contracts full (max 40)" };
-      contracts.push({ id: cid, text: cand.content.trim().slice(0, CONTRACT_TEXT_MAX), on: true });
-      const r = updatePersona(this.env, { contracts }, actor);
-      return { ...r, promoted: r.ok };
-    }
-    // 确认约定结果。接受 = 兑现，拒绝 = 落空；只认人（不自动判落空）
-    if (cand.reason === PROMISE_DUE_REASON) {
-      if (actor !== "human") return { ok: false, code: "E_PERM", message: cand.reason + " requires actor=human" };
-      const target = cand.mergedInto ? getMemory(this.env, cand.mergedInto) : null;
-      if (!target || !isPending(target)) return { ok: true }; // 已经结算过（或已延期另问）：只关掉候选
-      const r = this.settlePromise(target.id, verdict === "accepted" ? "kept" : "broken", actor);
-      return r.ok ? { ok: true } : { ok: false, code: r.code, message: r.message };
-    }
-    // 覆盖率不足的归纳。接受 = 写 topic（distilled）并落地成员；拒绝 = 这组跳过。只认人
-    if (cand.reason === DISTILL_CAND_REASON) {
-      if (actor !== "human") return { ok: false, code: "E_PERM", message: cand.reason + " requires actor=human" };
-      const gid = cand.semanticKey?.slice(DISTILL_CAND_REASON.length + 1) ?? "";
-      const g = getDistillGroup(this.env, gid);
-      if (!g || g.status !== "open") return { ok: true };
-      if (verdict === "rejected") {
-        setDistillStatus(this.env, g.id, "skipped");
-        return { ok: true };
-      }
-      const members = groupMembers(this.env, g);
-      if (members.length === 0) return { ok: true };
-      const ts = Date.now();
-      const mid = newId();
-      const hash = contentHash(cand.content);
-      const taken = findScopedByHash(this.env, hash, { level: "topic", project: cand.project, section: "distilled" });
-      insertMemory(this.env, {
-        id: mid,
-        level: "topic",
-        project: cand.project,
-        section: "distilled",
-        content: cand.content,
-        keywords: cand.keywords,
-        importance: cand.importance,
-        status: "active",
-        semanticKey: null,
-        confidence: null,
-        validFrom: ts,
-        validTo: null,
-        evidence: [],
-        hash: taken ? null : hash,
-        source: actor,
-        accessCount: 0,
-        tier: "hot",
-        createdAt: ts,
-        updatedAt: ts,
-      });
-      const u: DistillUndo = { ...landDistill(this.env, mid, g, members, actor, ts), created: true };
-      addAudit(this.env, { actor, action: "distill.land", target: mid, reason: "candidate-accepted:" + cand.id });
-      appendUndo(this.env, { actor, action: "distill.land", target: mid, payload: u });
-      return { ok: true };
-    }
-    const kind =
-      cand.reason === ARCHIVE_REASON ? "archive" : cand.reason === CORE_REASON ? "core" : WRITE_REASONS.has(cand.reason ?? "") ? "write" : null;
-    if (!kind) return { ok: true };
-    if (actor !== "human") return { ok: false, code: "E_PERM", message: cand.reason + " requires actor=human" };
-    if (kind === "write") {
-      if (verdict !== "accepted" || cand.level === "persona") return { ok: true };
-      const level = cand.level as Level;
-      const hash = contentHash(cand.content);
-      const taken = findScopedByHash(this.env, hash, { level, project: cand.project, section: cand.section, semanticKey: cand.reason === "distill-rules" ? null : cand.semanticKey });
-      const ts = Date.now();
-      if (!sameValidity(taken, cand, ts)) return { ok: false, code: "E_VALID", message: "validity differs or is not current" };
-      if (taken?.status === "active") return { ok: true };
-      const mid = newId();
-      insertMemory(this.env, {
-        id: mid,
-        level,
-        project: cand.project,
-        section: cand.section ?? null,
-        content: cand.content,
-        keywords: cand.keywords,
-        importance: cand.importance,
-        status: "active",
-        semanticKey: cand.reason === "distill-rules" ? null : cand.semanticKey,
-        confidence: null,
-        validFrom: ts,
-        validTo: cand.validTo ?? null,
-        evidence: cand.evidence,
-        hash: taken ? null : hash,
-        source: actor,
-        accessCount: 0,
-        tier: cand.tier,
-        createdAt: ts,
-        updatedAt: ts,
-      });
-      appendUndo(this.env, { actor, action: "memory.write", target: mid, payload: { id: mid } });
-      addAudit(this.env, { actor, action: "memory.write", target: mid, reason: "candidate-accepted:" + cand.id });
-      return { ok: true };
-    }
-    const target = cand.mergedInto ? getMemory(this.env, cand.mergedInto) : null;
-    if (!target) return { ok: true };
-    if (kind === "archive") {
-      if (verdict === "accepted") {
-        archiveInTransaction(this.writeDeps(), target.id, actor);
-      } else if (target.status === "stale") {
-        reviseMemory(this.env, target.id, { status: "active", validTo: null }, actor);
-        appendUndo(this.env, { actor, action: "dream.status", target: target.id, payload: { before: { status: "stale", validTo: target.validTo }, after: { status: "active", validTo: null } } });
-      }
-      return { ok: true };
-    }
-    if (verdict === "accepted" && target.tier !== "core") {
-      reviseMemory(this.env, target.id, { tier: "core" }, actor);
-      appendUndo(this.env, { actor, action: "memory.update", target: target.id, payload: { before: { tier: target.tier }, after: { tier: "core" } } });
-    }
-    return { ok: true };
+  decideCandidate(id: string, verdict: Verdict, actor: string, targetId?: string) {
+    return this.candidateDecisions().decideCandidate(id, verdict, actor, targetId);
   }
 
   /**
@@ -1689,93 +1333,11 @@ export class WeaveService {
   }
 
   listConflicts(status?: string): ConflictRow[] {
-    return listConflicts(this.env, status);
+    return this.candidateDecisions().listConflicts(status);
   }
 
-  /**
-   * 冲突裁决：只裁决 open 的冲突。
-   * 语义键冲突里新写入的一方是冻结候选（不是记忆）：选它时把候选落成记忆，败者归档；
-   * 不选它时候选记为 rejected。整次裁决写一条 undo，可在治理页撤销。
-   */
-  resolveConflict(id: string, winnerId: string | null, actor: string): { ok: boolean; code?: ErrCode; message?: string; memoryId?: string } {
-    if (actor !== "human") return { ok: false, code: "E_PERM" };
-    const db = this.env.db;
-    db.exec("SAVEPOINT resolve_conflict");
-    try {
-      const result = this.resolveInTransaction(id, winnerId, actor);
-      if (!result.ok) db.exec("ROLLBACK TO resolve_conflict");
-      db.exec("RELEASE resolve_conflict");
-      return result;
-    } catch (err) {
-      db.exec("ROLLBACK TO resolve_conflict; RELEASE resolve_conflict");
-      return { ok: false, code: "E_DB", message: String(err) };
-    }
-  }
-
-  private resolveInTransaction(id: string, winnerId: string | null, actor: string): { ok: boolean; code?: ErrCode; message?: string; memoryId?: string } {
-    const conflict = listConflicts(this.env).find((c) => c.id === id);
-    if (!conflict) return { ok: false, code: "E_VALID", message: "conflict not found" };
-    if (conflict.status !== "open") return { ok: false, code: "E_VALID", message: "conflict already resolved" };
-    if (winnerId !== null && !conflict.contenders.some((t) => t.id === winnerId)) {
-      return { ok: false, code: "E_VALID", message: "winner is not a contender" };
-    }
-    const r = resolveConflict(this.env, id, winnerId, actor);
-    if (!r.ok) return r;
-    const undo: { conflictId: string; archived: Array<{ id: string; before: EntryStatus }>; candidates: string[]; created: string | null } = {
-      conflictId: id,
-      archived: r.archived ?? [],
-      candidates: [],
-      created: null,
-    };
-    let memoryId: string | undefined;
-    for (const t of conflict.contenders) {
-      const cand = getMemory(this.env, t.id) ? null : getCandidate(this.env, t.id);
-      if (!cand || cand.verdict !== "frozen") continue;
-      undo.candidates.push(cand.id);
-      if (t.id === winnerId && cand.level !== "persona") {
-        const level = cand.level as Level;
-        const ts = Date.now();
-        const mid = newId();
-        const hash = contentHash(cand.content);
-        const taken = findScopedByHash(this.env, hash, { level, project: cand.project, section: cand.section, semanticKey: cand.semanticKey });
-        if (!sameValidity(taken, cand, ts)) return { ok: false, code: "E_VALID", message: "validity differs or is not current" };
-        if (taken?.status === "active") {
-          memoryId = taken.id;
-          decideCandidate(this.env, cand.id, "accepted", actor, memoryId);
-          continue;
-        }
-        insertMemory(this.env, {
-          id: mid,
-          level,
-          project: cand.project,
-          section: cand.section ?? null,
-          content: cand.content,
-          keywords: cand.keywords,
-          importance: cand.importance,
-          status: "active",
-          semanticKey: cand.semanticKey,
-          confidence: null,
-          validFrom: ts,
-          validTo: cand.validTo ?? null,
-          evidence: cand.evidence,
-          hash: taken ? null : hash,
-          source: actor,
-          accessCount: 0,
-          tier: cand.tier,
-          createdAt: ts,
-          updatedAt: ts,
-        });
-        addAudit(this.env, { actor, action: "memory.write", target: mid, reason: "conflict-resolved:" + id });
-        undo.created = mid;
-        memoryId = mid;
-        decideCandidate(this.env, cand.id, "accepted", actor, mid);
-      } else {
-        decideCandidate(this.env, cand.id, "rejected", actor);
-      }
-    }
-    appendUndo(this.env, { actor, action: "conflict.resolve", target: id, payload: { ...undo, stamp: conflictStamp(this.env, id, undo.created) } });
-    this.scheduleMirror();
-    return { ok: true, memoryId };
+  resolveConflict(id: string, winnerId: string | null, actor: string) {
+    return this.candidateDecisions().resolveConflict(id, winnerId, actor);
   }
 
   audit(f: { actor?: string; action?: string; since?: number; limit?: number }): AuditRow[] {
@@ -1802,56 +1364,25 @@ export class WeaveService {
    * 调用即续期，所以定时器每轮调用一次即可保活；只读库恒为 false。
    */
   canRunBackground(now: number = Date.now()): boolean {
-    return this.backgroundLease === null || this.backgroundLease.hold(now);
+    return background.canRunBackground(this.backgroundLease, now);
   }
 
   /**
    * 后台租约状态（只读，不续期）。
    * `shared=false` 表示没有租约（单进程/只读/直接 new），后台任务照常跑。
    */
-  backgroundLeaseStatus(): {
-    shared: boolean;
-    owned: boolean;
-    holder: { pid: number | null; host: string | null; heartbeatAt: number; expiresAt: number } | null;
-  } {
-    const guard = this.backgroundLease;
-    if (!guard) return { shared: false, owned: true, holder: null };
-    const info = guard.info();
-    return {
-      shared: true,
-      owned: info?.owner === guard.owner,
-      holder: info ? { pid: info.pid, host: info.host, heartbeatAt: info.heartbeatAt, expiresAt: info.expiresAt } : null,
-    };
+  backgroundLeaseStatus(): background.BackgroundLeaseStatus {
+    return background.backgroundLeaseStatus(this.backgroundLease);
   }
 
   // ---------- 白盒监控（只读） ----------
 
   health(): HealthReport {
-    const provider = getEmbeddingProviderStore();
-    let backend: "sqlite-vec" | "vectra" | "builtin" | "disabled" = "disabled";
-    try {
-      backend = getVectorBackend(this.env);
-    } catch {
-      backend = "disabled";
-    }
-    const route = this.vectorRouteState();
-    return runHealthCheck(this.env, {
-      budget: this.config.budget,
-      auditKeepDays: this.config.governance.auditKeepDays,
-      vector: {
-        provider: provider?.provider ?? null,
-        model: provider?.model ?? null,
-        dimensions: provider?.dimensions ?? null,
-        backend,
-        enabled: route.enabled,
-        reason: route.reason,
-      },
-    });
+    return diagnostics.health(this, () => this.vectorRouteState());
   }
 
   queues(detailLimit?: number): QueueStats & { detail?: QueueDetail } {
-    const stats = getQueueStats(this.env);
-    return detailLimit === undefined ? stats : { ...stats, detail: getQueueDetail(this.env, detailLimit) };
+    return diagnostics.queues(this.env, detailLimit);
   }
 
   memoryDetail(id: string): MemoryDetail | null {
@@ -2078,48 +1609,32 @@ export class WeaveService {
    * 现在设置页保存后立即调用这里，启用/停用都在当轮生效。
    */
   syncMultiPersona(): void {
-    const cfg = this.config.multiPersona;
-    this.personaManager = cfg?.enabled ? new PersonaManager(cfg) : null;
+    return this.sessionPersonas.syncMultiPersona(this);
   }
 
   /**
    * 设置会话级 persona 覆盖
    */
   setSessionPersona(sessionId: string, overrides: SessionPersonaOverrides): void {
-    if (!this.personaManager) {
-      this.logger?.warn("[Persona] multiPersona not enabled");
-      return;
-    }
-    try {
-      setSessionPersonaStorage(this.env, sessionId, overrides);
-    } catch (err) {
-      this.logger?.warn("[Persona] setSessionPersona failed:", { error: String(err) });
-    }
+    return this.sessionPersonas.setSessionPersona(this, sessionId, overrides);
   }
 
   /**
    * 清除会话级 persona
    */
   clearSessionPersona(sessionId: string): void {
-    if (!this.personaManager) return;
-    try {
-      clearSessionPersonaStorage(this.env, sessionId);
-    } catch (err) {
-      this.logger?.warn("[Persona] clearSessionPersona failed:", { error: String(err) });
-    }
+    return this.sessionPersonas.clearSessionPersona(this, sessionId);
   }
 
   /**
    * 获取会话级 persona（如果有）
    */
   getSessionPersona(sessionId: string): SessionPersona | null {
-    if (!this.personaManager) return null;
-    try {
-      return getSessionPersonaStorage(this.env, sessionId);
-    } catch (err) {
-      this.logger?.warn("[Persona] getSessionPersona failed:", { error: String(err) });
-      return null;
-    }
+    return this.resolveSessionPersona(sessionId).sessionPersona;
+  }
+
+  resolveSessionPersona(sessionId: string) {
+    return this.sessionPersonas.resolveSessionPersona(this, sessionId);
   }
 
   // ---------- 注入装配（会话级） ----------
@@ -2183,7 +1698,7 @@ export class WeaveService {
     return this.renderState.replayBlock(this, sessionId);
   }
 
-  /** 会话原文旁路：默认关闭；FTS 索引未建时返回空 */
+  /** 会话原文旁路：FTS 索引未建时返回空 */
   quoteLookup(query: string): QuoteHit[] {
     return quoteLookupOf(this, query);
   }
@@ -2197,8 +1712,32 @@ export class WeaveService {
    * 按文件 mtime 增量同步会话原文索引。
    * zstd 不可用时强制 quote.enabled=false（降级分支），返回 available:false。
    */
-  async refreshQuoteIndex(opts?: { now?: number }): Promise<QuoteSyncReport> {
-    return refreshQuoteIndexOf(this, opts);
+  private quoteRun: { stopped: boolean; job?: Promise<QuoteSyncReport> } = { stopped: false };
+
+  refreshQuoteIndex(opts?: { now?: number }): Promise<QuoteSyncReport> {
+    const run = this.quoteRun;
+    return run.job ??= refreshQuoteIndexOf(this, { ...opts, stopped: () => run.stopped })
+      .finally(() => { run.job = undefined; });
+  }
+
+  startQuoteSync(): () => void {
+    // 停止标记只属于本轮，重启不复用旧任务或它的 finally。
+    if (this.quoteRun.stopped) this.quoteRun = { stopped: false };
+    const run = this.quoteRun;
+    const tick = () => {
+      if (!run.stopped && this.config.quote.enabled === true && !this.paused && !this.env.readonly) {
+        void this.refreshQuoteIndex().catch(() => { /* 后台失败等下轮重试，不记录路径或原文 */ });
+      }
+    };
+    const first = setTimeout(tick, 3000);
+    const timer = setInterval(tick, 60000);
+    first.unref?.();
+    timer.unref?.();
+    return () => {
+      run.stopped = true;
+      clearTimeout(first);
+      clearInterval(timer);
+    };
   }
 
   // ---------- Markdown 镜像（只读派生视图，SQLite 为准） ----------
@@ -2250,7 +1789,10 @@ export class WeaveService {
   /** 手动触发（weave_consolidate / /weave dream）：与自动 dream 同一管线；resetFailures 解除失败上限 */
   consolidate(actor: string = "dream", opts?: { resetFailures?: boolean }): DreamReport {
     const r = dreamConsolidate(this, actor, opts);
-    if (r.ran) this.curateSnap.refresh(this);
+    if (r.ran) {
+      this.curateSnap.refresh(this);
+      this.activity.completed(!r.roundErrors?.length);
+    }
     this.scheduleMirror();
     return r;
   }
@@ -2261,6 +1803,7 @@ export class WeaveService {
     if (r.ran) {
       this.curateSnap.refresh(this);
       this.scheduleMirror();
+      this.activity.completed(!r.roundErrors?.length);
     }
     return r;
   }
@@ -2290,125 +1833,27 @@ export class WeaveService {
   // ---------- 预设卡（spec memweave-preset/1，不含记忆） ----------
 
   listPresets(): Array<{ id: string; spec: string; label: string | null; description: string | null; importedAt: number; builtin: boolean }> {
-    const rows = this.env.db
-      .prepare(
-        "SELECT id, spec, label, description, source, imported_at FROM persona_presets" +
-          " ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, imported_at DESC, id",
-      )
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      spec: String(r.spec),
-      label: r.label == null ? null : String(r.label),
-      description: r.description == null ? null : String(r.description),
-      importedAt: Number(r.imported_at ?? 0),
-      builtin: r.source === "builtin",
-    }));
+    return presets.listPresets(this.env);
   }
 
-  /**
-   * 内置预设写进 persona_presets（启动 / 彻底重置后调用）。
-   * 只覆盖 source = 'builtin' 的同 id 行，插件升级时内置内容跟着更新；
-   * 不改当前人格。只读模式下写不了就跳过。
-   */
   seedBuiltinPresets(): number {
-    let n = 0;
-    try {
-      const upsert = this.env.db.prepare(
-        "INSERT INTO persona_presets (id, spec, label, description, author, tags, payload, source, imported_at)" +
-          " VALUES (?, ?, ?, ?, NULL, NULL, ?, 'builtin', 0)" +
-          " ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, label = excluded.label," +
-          " description = excluded.description, payload = excluded.payload" +
-          " WHERE persona_presets.source = 'builtin'",
-      );
-      for (const p of BUILTIN_PRESETS) {
-        const payload = JSON.stringify(sanitizePresetPayload(p.payload));
-        const cur = this.env.db
-          .prepare("SELECT payload, label, description, source FROM persona_presets WHERE id = ?")
-          .get(p.id) as Record<string, unknown> | undefined;
-        if (cur && (cur.source !== "builtin" || (cur.payload === payload && cur.label === p.label && cur.description === p.description))) continue;
-        upsert.run(p.id, p.spec, p.label, p.description, payload);
-        n += 1;
-      }
-      // 插件已下架的内置卡（旧版本写进库、新版本不再提供的 builtin- 行）：只删 source='builtin' 的行，用户自己的卡不动；
-      // 已经应用到当前人格的内容不受影响（人格表与预设表分开存）
-      const keep = BUILTIN_PRESETS.map((p) => p.id);
-      const stale = this.env.db
-        .prepare("DELETE FROM persona_presets WHERE source = 'builtin' AND id NOT IN (" + keep.map(() => "?").join(", ") + ")")
-        .run(...keep) as { changes?: number };
-      n += Number(stale.changes ?? 0);
-    } catch {
-      // 只读库 / 表不存在：内置预设不可用，不影响其它功能
-    }
-    return n;
+    return presets.seedBuiltinPresets(this.env);
   }
 
   getPreset(id: string): { id: string; payload: PersonaConfig } | null {
-    const r = this.env.db.prepare("SELECT id, payload FROM persona_presets WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!r) return null;
-    try {
-      return {
-        id: String(r.id),
-        payload: sanitizePresetPayload(JSON.parse(String(r.payload)) as PersonaConfig),
-      };
-    } catch {
-      return null;
-    }
+    return presets.getPreset(this.env, id);
   }
 
-  /** 应用 = 只覆盖卡里出现的白名单键；切卡前自动存 autosave */
   async applyPreset(id: string, actor: string = "human"): Promise<{ ok: boolean; message?: string; code?: ErrCode }> {
-    const preset = this.getPreset(id);
-    if (!preset) return { ok: false, code: "E_VALID", message: "preset not found: " + id };
-    const cur = this.persona().config;
-    this.savePreset("autosave", cur, "auto save before applying " + id);
-    const patch: Partial<PersonaConfig> = {};
-    for (const key of PERSONA_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(preset.payload, key)) {
-        (patch as Record<string, unknown>)[key] = (preset.payload as Record<string, unknown>)[key];
-      }
-    }
-    const r = await this.updatePersona(patch, actor);
-    return r.ok ? { ok: true } : { ok: false, code: r.code, message: "apply failed" };
+    return presets.applyPreset(this, id, actor);
   }
 
-  /**
-   * 删除用户自己的预设卡（含 autosave）。内置卡不能删：删了下次启动也会被重新写回。
-   * 不进撤销台账：删除就是为了让内容彻底不在库里，台账里存一份就白删了；审计只记 id 和标题。
-   */
   deletePreset(id: string, actor: string): { ok: boolean; code?: ErrCode; message?: string } {
-    if (id.startsWith(BUILTIN_PREFIX)) return { ok: false, code: "E_VALID", message: "内置预设不能删除" };
-    const r = this.env.db.prepare("SELECT label, source FROM persona_presets WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-    if (!r) return { ok: false, code: "E_VALID", message: "preset not found: " + id };
-    if (r.source === "builtin") return { ok: false, code: "E_VALID", message: "内置预设不能删除" };
-    this.env.db.prepare("DELETE FROM persona_presets WHERE id = ?").run(id);
-    addAudit(this.env, { actor, action: "preset.delete", target: id, before: r.label == null ? undefined : String(r.label) });
-    this.scheduleMirror();
-    return { ok: true };
+    return presets.deletePreset(this, id, actor);
   }
 
   savePreset(id: string, payload: PersonaConfig, label?: string): void {
-    const ts = Date.now();
-    this.env.db
-      .prepare(
-        "INSERT INTO persona_presets (id, spec, label, description, author, tags, payload, source, imported_at)" +
-          " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)" +
-          " ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, label = excluded.label," +
-          " imported_at = excluded.imported_at",
-      )
-      .run(
-        id,
-        "memweave-preset/1",
-        label ?? null,
-        null,
-        null,
-        null,
-        JSON.stringify(sanitizePresetPayload(payload)),
-        "local",
-        ts,
-      );
+    return presets.savePreset(this.env, id, payload, label);
   }
 
   // ---------- 备份 / 导入导出 / 彻底重置 ----------
@@ -2452,9 +1897,10 @@ export class WeaveService {
     }
   }
 
-  listImportRollbacks(): Array<{ rollbackId: string; at: number; actor: string; rolledBackAt: number | null }> {
-    const rows = this.env.db.prepare("SELECT id, created_at, actor, rolled_back_at FROM import_undo ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
+  listImportRollbacks(): Array<{ rollbackId: string; at: number; actor: string; rolledBackAt: number | null; outcome?: string }> {
+    const rows = this.env.db.prepare("SELECT id, created_at, actor, rolled_back_at, CASE WHEN rolled_back_at IS NOT NULL AND json_valid(payload) THEN json_extract(payload, '$.outcome') END AS outcome FROM import_undo ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
     const out = rows.map((row) => ({
+      ...(typeof row.outcome === "string" ? { outcome: row.outcome } : {}),
       rollbackId: String(row.id),
       at: Number(row.created_at),
       actor: String(row.actor),
@@ -2474,9 +1920,22 @@ export class WeaveService {
     return out.sort((a, b) => b.at - a.at);
   }
 
+  /** 历史单独导出，不作为备份或导入载荷的一部分。 */
+  exportHistory() {
+    return exportHistory(this.env, this.termsSensitive().custom);
+  }
+
   /** 导出：记忆 JSON（七层 + 元数据）+ 人格预设卡 + Markdown 镜像目录 */
   exportAll(): Record<string, unknown> {
-    const memories = LEVEL_ORDER.flatMap((l) => listMemory(this.env, { level: l }));
+    const memories = exportMemories(this.env, LEVEL_ORDER.flatMap(l => listMemory(this.env, { level: l })));
+    // 镜像可能尚未刷新，只附带仍与本次导出一致的行。
+    const lines = new Set(memories.filter(e => e.status !== 'archived').map(e =>
+      renderLine(e.id, (e.status === 'active' ? '' : `[${e.status}] `) + e.content)));
+    for (const line of renderPersonaLines(this.persona().config)) lines.add(renderLine(line.id, line.text));
+    const mirror = this.exportMirror();
+    for (const name of Object.keys(mirror)) {
+      mirror[name] = mirror[name].split(/\r?\n/).filter(line => lines.has(line)).join('\n');
+    }
     // 内置预设随插件自带，不进导出包（导到别处会变成普通预设，之后插件更新就跟不上了）
     const presets = this.listPresets()
       .filter((p) => !p.builtin)
@@ -2490,7 +1949,7 @@ export class WeaveService {
       persona: this.persona().config,
       presets,
       memories,
-      mirror: this.exportMirror(),
+      mirror,
     };
   }
 
@@ -2510,199 +1969,20 @@ export class WeaveService {
     return out;
   }
 
-  /** 导入预检：只认 memweave-export/1，报告 新增/跳过/冲突 */
   importScan(payload: Record<string, unknown>): Record<string, unknown> {
-    if (payload.spec !== "memweave-export/1") {
-      return { ok: false, code: "E_VALID", message: "只认 spec: memweave-export/1，其它格式拒绝导入" };
-    }
-    const memories = Array.isArray(payload.memories) ? (payload.memories as MemoryEntry[]) : [];
-    let adds = 0;
-    let skips = 0;
-    let conflicts = 0;
-    const classify = importClassifier(this.env);
-    for (const e of memories) {
-      const kind = classify(e);
-      if (kind === "ok") adds += 1;
-      else if (kind === "conflict") conflicts += 1;
-      else skips += 1;
-    }
-    const presets = Array.isArray(payload.presets) ? payload.presets : [];
-    return {
-      ok: true,
-      adds,
-      skips,
-      conflicts,
-      total: memories.length,
-      presets: presets.length,
-      mirror: payload.mirror && typeof payload.mirror === "object" ? Object.keys(payload.mirror).length : 0,
-    };
+    return importScan(this.env, payload);
   }
 
-  /**
-   * 导入：强制备份 → 分类落库（去重跳过 / 语义冲突不并入）→ 报告 + 回滚句柄。
-   * 预设卡只收自家 id 白名单且不覆盖已有卡；镜像是派生视图，不回写（导入后自动重建）。
-   */
   async importRun(payload: Record<string, unknown>, actor: string): Promise<Record<string, unknown>> {
-    const scan = this.importScan(payload);
-    if (scan.ok !== true) return scan;
-
-    let backup = "";
-    let added = 0;
-    let skipped = 0;
-    let conflicts = 0;
-    let newPresetIds: string[] = [];
-    let rollbackId = "";
-    try {
-      backup = this.env.backup("before-import");
-      const memories = Array.isArray(payload.memories) ? (payload.memories as MemoryEntry[]) : [];
-      const classify = importClassifier(this.env);
-      const reservedIds = new Set<string>();
-      const additions: MemoryEntry[] = [];
-      for (const e of memories) {
-        const kind = classify(e);
-        if (kind === "conflict") {
-          conflicts += 1;
-          continue;
-        }
-        if (kind !== "ok") {
-          skipped += 1;
-          continue;
-        }
-        const ts = Date.now();
-        const id = e.id && !this.getMemory(e.id) && !reservedIds.has(e.id) ? e.id : newId();
-        reservedIds.add(id);
-        additions.push({
-          ...e,
-          id,
-          hash: contentHash(e.content),
-          createdAt: e.createdAt || ts,
-          updatedAt: e.updatedAt || ts,
-        });
-        added += 1;
-      }
-
-      const presets = Array.isArray(payload.presets) ? (payload.presets as Array<Record<string, unknown>>) : [];
-      const plannedPresets: Array<{ id: string; payload: PersonaConfig; label?: string }> = [];
-      const seenPresetIds = new Set<string>();
-      newPresetIds = [];
-      for (const p of presets) {
-        const id = typeof p?.id === "string" ? p.id : "";
-        if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || id.startsWith(BUILTIN_PREFIX) || seenPresetIds.has(id) || this.getPreset(id)) continue;
-        const card = (p.payload ?? null) as PersonaConfig | null;
-        if (!card || typeof card !== "object") continue;
-        seenPresetIds.add(id);
-        newPresetIds.push(id);
-        plannedPresets.push({ id, payload: sanitizePresetPayload(card), label: typeof p.label === "string" ? p.label : undefined });
-      }
-
-      const personaBefore = this.persona().config;
-      const personaAfter = payload.persona && typeof payload.persona === "object"
-        ? payload.persona as Partial<PersonaConfig>
-        : null;
-      rollbackId = "imp-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
-      const undo = {
-        rollbackId,
-        at: Date.now(),
-        actor,
-        addedIds: additions.map((e) => e.id),
-        addedItems: additions.map((e) => ({ id: e.id, hash: e.hash ?? undefined })),
-        newPresetIds,
-        personaBefore: personaAfter ? personaBefore : null,
-      };
-
-      await this.env.withWrite(() => {
-        for (const entry of additions) insertMemory(this.env, entry);
-        for (const preset of plannedPresets) this.savePreset(preset.id, preset.payload, preset.label);
-        if (personaAfter) {
-          const updated = updatePersona(this.env, personaAfter, actor);
-          if (!updated.ok) throw new Error("persona import failed: " + String(updated.code));
-        }
-        this.env.db.prepare(
-          "INSERT INTO import_undo (id, created_at, actor, payload, rolled_back_at) VALUES (?, ?, ?, ?, NULL)",
-        ).run(rollbackId, undo.at, actor, JSON.stringify(undo));
-        addAudit(this.env, {
-          actor,
-          action: "import.run",
-          target: "memweave-export/1",
-          after: JSON.stringify({ added, skipped, conflicts, rollbackId }),
-        });
-      });
-    } catch (e) {
-      return { ok: false, code: "E_DB", message: "import failed: " + String(e) };
-    }
-    this.scheduleMirror();
-    return { ok: true, added, skipped, conflicts, backup, rollbackId, presets: newPresetIds.length };
+    const result = await importRun(this.env, payload, actor, this.savePreset.bind(this));
+    if (result.ok) this.scheduleMirror();
+    return result;
   }
 
-  /** 可回滚：按回滚句柄撤销本次导入（新增条目 / 新预设卡 / 人格还原） */
   async rollbackImport(rollbackId: string, actor: string = "human"): Promise<Record<string, unknown>> {
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(rollbackId)) {
-      return { ok: false, code: "E_VALID", message: "bad rollback id" };
-    }
-    const file = join(this.env.dataDir, "import-undo", rollbackId + ".json");
-    let undo: {
-      addedIds?: string[];
-      addedItems?: Array<{ id: string; hash?: string }>;
-      newPresetIds?: string[];
-      personaBefore?: PersonaConfig | null;
-    };
-    const stored = this.env.db.prepare("SELECT payload, rolled_back_at FROM import_undo WHERE id = ?").get(rollbackId) as
-      | { payload: string; rolled_back_at: number | null }
-      | undefined;
-    const durable = Boolean(stored);
-    if (stored?.rolled_back_at != null) {
-      return { ok: true, removed: 0, skipped: 0, personaRestored: false, alreadyRolledBack: true };
-    }
-    try {
-      undo = stored ? JSON.parse(stored.payload) as typeof undo : JSON.parse(readFileSync(file, "utf8")) as typeof undo;
-    } catch {
-      return { ok: false, code: "E_VALID", message: "rollback id not found: " + rollbackId };
-    }
-    let removed = 0;
-    let skipped = 0;
-    try {
-      const didRollback = await this.env.withWrite(() => {
-        if (durable) {
-          const handle = this.env.db.prepare("SELECT rolled_back_at FROM import_undo WHERE id = ?").get(rollbackId) as { rolled_back_at: number | null } | undefined;
-          if (!handle || handle.rolled_back_at != null) return false;
-        }
-        const items: Array<{ id: string; hash?: string }> = undo.addedItems ?? (undo.addedIds ?? []).map((id) => ({ id }));
-        for (const item of items) {
-          const current = getMemory(this.env, item.id);
-          if (!current) continue;
-          if (item.hash && current.hash !== item.hash) {
-            skipped += 1;
-            continue;
-          }
-          forgetMemory(this.env, item.id, actor);
-          removed += 1;
-        }
-        for (const pid of undo.newPresetIds ?? []) {
-          this.env.db.prepare("DELETE FROM persona_presets WHERE id = ?").run(pid);
-        }
-        if (undo.personaBefore) {
-          const restored = updatePersona(this.env, undo.personaBefore, actor);
-          if (!restored.ok) throw new Error("persona rollback failed: " + String(restored.code));
-        }
-        addAudit(this.env, {
-          actor,
-          action: "import.rollback",
-          target: rollbackId,
-          after: JSON.stringify({ removed, skipped }),
-        });
-        if (durable) {
-          this.env.db.prepare("UPDATE import_undo SET rolled_back_at = ? WHERE id = ? AND rolled_back_at IS NULL").run(Date.now(), rollbackId);
-        }
-        return true;
-      });
-      if (!didRollback) {
-        return { ok: true, removed: 0, skipped: 0, personaRestored: false, alreadyRolledBack: true };
-      }
-    } catch (e) {
-      return { ok: false, code: "E_DB", message: "import rollback failed: " + String(e) };
-    }
-    this.scheduleMirror();
-    return { ok: true, removed, skipped, personaRestored: undo.personaBefore != null };
+    const result = await rollbackImport(this.env, rollbackId, actor);
+    if (result.ok && !result.alreadyRolledBack) this.scheduleMirror();
+    return result;
   }
 
   // ---------- 向量后端管理----------
@@ -2902,8 +2182,46 @@ export class WeaveService {
   /** configureEmbedding 派生的后台任务（重建索引 / 消费队列）；可等待，便于观测与测试 */
   private vectorWork: Promise<void> = Promise.resolve();
 
-  /** 自动发现（本机 → 云）只跑一次；进程内复用同一个 promise */
+  /** 自动发现（仅回环）只跑一次；进程内复用同一个 promise */
   private embeddingDiscovery: Promise<{ ok: boolean; message: string; source?: string }> | null = null;
+
+  private embeddingEpoch = 0;
+  private managedEmbedding?: EmbeddingProvider & { dispose?(): void };
+
+  closeEmbedding(): void {
+    this.embeddingEpoch++;
+    if (this.managedEmbedding === getEmbeddingProviderStore()) setEmbeddingProviderStore(null);
+    this.managedEmbedding?.dispose?.();
+    this.managedEmbedding = undefined;
+  }
+
+  /** 启动时只自动启用已有兼容权重；绝不因缺配置覆盖旧索引。 */
+  initializeEmbedding(cfg: Partial<HttpEmbeddingConfig> | undefined, saved: boolean) {
+    if (cfg) {
+      const external = cfg.provider !== LOCAL_MODEL_PROVIDER && cfg.provider !== LOCAL_HASH_PROVIDER &&
+        !isLoopbackEmbeddingUrl(cfg.baseUrl ?? "");
+      if (cfg.enabled !== false && external && (saved || cfg.source != null) && cfg.source !== "manual") {
+        this.configureEmbedding(undefined);
+        this.config.embedding = cfg;
+        const message = "外部向量服务待确认，请检查地址后手动保存；未发送查询或历史正文";
+        this.embeddingDiscoveryStatus = { status: "none", source: cfg.source ?? "unknown", message };
+        return { ok: false, message };
+      }
+      return this.configureEmbedding(cfg);
+    }
+    const idle = this.configureEmbedding(undefined);
+    if (this.env.readonly || getVectorBackend(this.env) === "disabled") return idle;
+    const old = getEmbeddingConfigStore(this.env);
+    const previous = getVectorConfigStore(this.env);
+    if (previous && !previous.enabled && (previous.model || old)) return idle;
+    const prior = old ?? previous;
+    const spec = LOCAL_MODELS.find(m => (!prior?.model || (prior.provider === LOCAL_MODEL_PROVIDER &&
+      prior.model === m.id && prior.dimensions === m.dimensions)) && localModelReady(this.env.dataDir, m.id));
+    if (spec) return this.configureEmbedding({ provider: LOCAL_MODEL_PROVIDER, model: spec.id, dimensions: spec.dimensions });
+    this.embeddingDiscoveryStatus = { status: "none", message: prior?.model ? "保留历史索引，请手动确认向量服务" : "缺少可用本地权重，请安装或离线导入" };
+    if (!prior?.model) this.scheduleEmbeddingDiscovery();
+    return idle;
+  }
 
   /** 自动发现的最后状态，用于设置页说明「为什么现在是关键词」 */
   private embeddingDiscoveryStatus: {
@@ -2945,6 +2263,12 @@ export class WeaveService {
    * @returns 是否装配成功；失败原因写日志，不抛给宿主。
    */
   configureEmbedding(cfg: Partial<HttpEmbeddingConfig> | undefined): { ok: boolean; message: string } {
+    const oldManaged = this.managedEmbedding;
+    const oldProvider = getEmbeddingProviderStore();
+    const oldConfig = this.config.embedding;
+    if (!cfg || cfg.enabled === false) this.closeEmbedding();
+    else this.embeddingEpoch++;
+    this.embeddingDiscoveryStatus = null;
     if (!cfg) {
       // 没有任何配置：解除注入，语义路退回关键词
       setEmbeddingProviderStore(null);
@@ -2971,21 +2295,28 @@ export class WeaveService {
       }
       return { ok: true, message: "embedding is disabled" };
     }
+    const restore = () => {
+      if (this.managedEmbedding !== oldManaged) this.managedEmbedding?.dispose?.();
+      this.managedEmbedding = oldManaged;
+      setEmbeddingProviderStore(oldProvider);
+      if (oldProvider) this.config.embedding = oldConfig;
+    };
     // 先记账再解析：配置写错时状态里应显示「有配置但 provider 不可用」
     // 而不是含糊的「未配置」，否则用户不知道该去改什么。
     this.config.embedding = { ...cfg };
     const resolved = resolveEmbeddingConfig(cfg);
     if (!resolved) {
-      setEmbeddingProviderStore(null);
+      restore();
       return { ok: false, message: "embedding config is incomplete (need baseUrl, model, dimensions)" };
     }
     if (this.env.readonly) {
+      restore();
       return { ok: false, message: "database is readonly; embedding config not applied" };
     }
 
     let provider: EmbeddingProvider;
     if (resolved.provider === LOCAL_MODEL_PROVIDER && !localModelReady(this.env.dataDir, resolved.model)) {
-      setEmbeddingProviderStore(null);
+      restore();
       return { ok: false, message: "本地模型还没装好：去设置页的「向量检索」里点「下载模型」" };
     }
     try {
@@ -3000,10 +2331,11 @@ export class WeaveService {
               })
             : createHttpEmbeddingProvider(resolved);
     } catch (e) {
-      setEmbeddingProviderStore(null);
+      restore();
       return { ok: false, message: "failed to create embedding provider: " + String(e) };
     }
 
+    this.managedEmbedding = provider;
     setEmbeddingProviderStore(provider);
     // 修正：配置成功就等于开启。`HttpEmbeddingConfig.enabled` 缺省视为开启
     // 这里把它显式补成 true，`recallAsync` 才不会因为用户没写 enabled 而跳过语义路。
@@ -3014,39 +2346,37 @@ export class WeaveService {
     // 否则队列只进不出，而且下次开后端还会因为 enabled 已是 true 而跳过重建。
     try {
       if (getVectorBackend(this.env) === "disabled") {
+        oldManaged?.dispose?.();
         return { ok: false, message: "vector backend is disabled (MEMWEAVE_VECTOR_BACKEND=off)" };
       }
     } catch {
+      restore();
       return { ok: false, message: "vector backend is unavailable" };
     }
 
+    let rebuilding: boolean;
     try {
-      const previous = getVectorConfigStore(this.env);
-      const needs = updateEmbeddingConfigStore(this.env, {
-        provider: provider.provider,
-        model: provider.model,
-        dimensions: provider.dimensions,
-      });
-      // 配置了 provider 就等于「要用语义路」
-      setVectorConfig(this.env, {
-        enabled: true,
-        provider: provider.provider,
-        model: provider.model,
-        dimensions: provider.dimensions,
-      });
-      // setVectorConfig 用「当前配置」重算 needs_reindex，会把上面刚判出的 true 抹掉；
-      // 换模型/维度后这句话是这个状态的唯一真相，显式写回去。
-      if (needs) {
-        try {
-          this.env.db.prepare("UPDATE vector_config SET needs_reindex = 1 WHERE id = 1").run();
-        } catch {
-          // 标记写不进去不影响下面的重建
+      rebuilding = vectorWrite(this.env, () => {
+        const previous = getVectorConfigStore(this.env);
+        const target = provider;
+        const changed = updateEmbeddingConfigStore(this.env, target);
+        setVectorConfig(this.env, { enabled: true, ...target });
+        if (!matchesProvider(this.env, provider)) throw new Error("vector config not persisted");
+        const pending = this.env.db.prepare("SELECT needs_reindex FROM vector_config WHERE id=1").get()?.needs_reindex;
+        // 同一目标重启保留已完成的分批结果和失败记录，不重置其它进程的租约。
+        if (previous?.enabled && getVectorGeneration(this.env).building != null) return true;
+        if (changed || !previous?.enabled || pending) {
+          beginRebuild(this.env);
+          return true;
         }
-      }
-      // 换模型后旧向量维度不同：清掉并重新入队是纯 SQL，不需要调 embedding
-      // 所以即使后台租约在别的进程手里也立刻做 —— 那边会在下一分钟消费队列。
-      // 首次开启（之前 enabled=false）同样走这条：把现有记忆全部入队，否则只有新写入才有向量。
-      if (!previous?.enabled || needs) this.rebuildVectorIndexNow();
+        return false;
+      });
+    } catch (e) {
+      restore();
+      return { ok: false, message: "failed to persist embedding config: " + String(e) };
+    }
+    oldManaged?.dispose?.();
+    try {
       // 多进程时只让后台租约持有者真正跑 embedding / 消费队列
       if (!this.canRunBackground()) {
         return {
@@ -3055,14 +2385,30 @@ export class WeaveService {
         };
       }
       this.trackVectorWork(
-        !previous?.enabled || needs
+        rebuilding
           ? this.pumpVectorQueue(20).then(() => undefined)
           : this.pumpVectorQueue().then(() => undefined),
       );
       return { ok: true, message: `embedding provider ready (${provider.provider}/${provider.model}, ${provider.dimensions}d)` };
     } catch (e) {
-      return { ok: false, message: "failed to persist embedding config: " + String(e) };
+      return { ok: false, message: "failed to schedule embedding work: " + String(e) };
     }
+  }
+
+  // settings 使用深合并，显式覆盖旧密钥；带凭据的 URL 不能在重启后静默换成另一端点。
+  private persistEmbeddingSettings(cfg: Partial<HttpEmbeddingConfig>): boolean {
+    const { enabled, provider, model, dimensions, timeoutMs, source, revision, weightsSha256,
+      quantization, pooling, normalize, preprocessing } = cfg;
+    let baseUrl = cfg.baseUrl;
+    if (baseUrl) {
+      try {
+        const url = new URL(baseUrl);
+        if (url.username || url.password || url.search || url.hash) baseUrl = undefined;
+      } catch { baseUrl = undefined; }
+    }
+    return this.persistSettings({ embedding: { enabled: cfg.baseUrl && !baseUrl ? false : enabled, provider, model,
+      dimensions, timeoutMs, source, baseUrl, apiKey: undefined, revision, weightsSha256, quantization,
+      pooling, normalize, preprocessing } });
   }
 
   /**
@@ -3071,19 +2417,21 @@ export class WeaveService {
    * 模型留空就从 `/models` 里挑，维度留空就真打一次 `/embeddings` 量出来
    * 用户不必知道 nomic-embed-text 是 768 维。验证失败只回原因，不改现有 provider。
    */
-  async applyEmbeddingConfig(input: {
-    enabled?: boolean;
-    provider?: string;
-    baseUrl?: string;
-    model?: string;
-    apiKey?: string;
-    dimensions?: number;
-  }): Promise<{ ok: boolean; message: string; model?: string; dimensions?: number }> {
+  async applyEmbeddingConfig(input: Pick<Partial<HttpEmbeddingConfig>, "enabled" | "provider" | "baseUrl" |
+    "model" | "apiKey" | "dimensions" | "revision" | "weightsSha256" | "quantization" | "pooling" |
+    "normalize" | "preprocessing">): Promise<{ ok: boolean; persisted?: boolean; apiKeySessionOnly?: boolean; message: string; model?: string; dimensions?: number }> {
     if (this.env.readonly) return { ok: false, message: "记忆库处于只读模式，无法修改向量配置" };
     const prev = this.config.embedding ?? {};
     const baseUrl = (input.baseUrl ?? "").trim() || String(prev.baseUrl ?? "");
-    const model = (input.model ?? "").trim() || String(prev.model ?? "");
-    const apiKey = (input.apiKey ?? "").trim() || prev.apiKey;
+    // 同地址省略 model 才沿用；显式空串交给 HTTP 探测自动挑选。
+    const model = input.model?.trim() ?? (baseUrl === prev.baseUrl ? String(prev.model ?? "") : "");
+    const apiKey = (input.apiKey ?? "").trim() || (baseUrl === prev.baseUrl ? prev.apiKey : undefined);
+    const prior = baseUrl === prev.baseUrl && model === prev.model ? prev : {};
+    const identity = {
+      revision: input.revision ?? prior.revision, weightsSha256: input.weightsSha256 ?? prior.weightsSha256,
+      quantization: input.quantization ?? prior.quantization, pooling: input.pooling ?? prior.pooling,
+      normalize: input.normalize ?? prior.normalize, preprocessing: input.preprocessing ?? prior.preprocessing,
+    };
     const declaredInput = Number(input.dimensions);
     const providerName =
       (input.provider ?? "").trim() ||
@@ -3091,6 +2439,7 @@ export class WeaveService {
 
     if (input.enabled === false) {
       const next: Partial<HttpEmbeddingConfig> = {
+        ...identity,
         enabled: false,
         provider: providerName || prev.provider,
         baseUrl,
@@ -3101,8 +2450,8 @@ export class WeaveService {
           : prev.dimensions,
       };
       const r = this.configureEmbedding(next);
-      this.persistSettings({ embedding: next });
-      return { ok: r.ok, message: "语义检索已关闭，召回走关键词 + 关联图" };
+      const persisted = r.ok && this.persistEmbeddingSettings(next);
+      return { ...r, persisted, apiKeySessionOnly: r.ok && !!apiKey, message: r.ok ? "语义检索已关闭，召回走关键词 + 关联图" : r.message };
     }
 
     if (providerName === LOCAL_HASH_PROVIDER) {
@@ -3119,8 +2468,8 @@ export class WeaveService {
         dimensions: dims,
       };
       const r = this.configureEmbedding(next);
-      this.persistSettings({ embedding: next });
-      return { ...r, model: LOCAL_HASH_MODEL, dimensions: dims };
+      const persisted = r.ok && this.persistEmbeddingSettings(next);
+      return { ...r, persisted, model: LOCAL_HASH_MODEL, dimensions: dims };
     }
 
     if (providerName === LOCAL_MODEL_PROVIDER) {
@@ -3142,65 +2491,73 @@ export class WeaveService {
         timeoutMs: 20000,
       };
       const r = this.configureEmbedding(next);
-      this.persistSettings({ embedding: next });
-      return { ...r, model: spec.id, dimensions: dims };
+      const persisted = r.ok && this.persistEmbeddingSettings(next);
+      return { ...r, persisted, model: spec.id, dimensions: dims };
     }
 
     if (!baseUrl) {
       return { ok: false, message: "请填写服务地址，例如 http://127.0.0.1:11434/v1" };
     }
 
+    const epoch = ++this.embeddingEpoch;
     const probe = await probeEmbeddingConfig({
       baseUrl,
       model: model || undefined,
       apiKey,
       dimensions: Number.isFinite(declaredInput) && declaredInput > 0 ? Math.floor(declaredInput) : undefined,
     });
+    if (epoch !== this.embeddingEpoch) return { ok: false, message: "配置已变更，忽略旧探测结果" };
     if (!probe.ok) return { ok: false, message: probe.message };
 
     const next: Partial<HttpEmbeddingConfig> = {
+      ...identity,
       enabled: true,
       baseUrl,
+      provider: "openai-compatible",
+      source: "manual",
       model: probe.model,
       dimensions: probe.dimensions,
       apiKey,
       timeoutMs: 15000,
     };
     const r = this.configureEmbedding(next);
-    this.persistSettings({ embedding: next });
-    return { ...r, model: probe.model, dimensions: probe.dimensions };
+    const persisted = r.ok && this.persistEmbeddingSettings(next);
+    return { ...r, persisted, apiKeySessionOnly: r.ok && !!apiKey, model: probe.model, dimensions: probe.dimensions };
   }
 
   /**
-   * 设置页「重新探测」——绕过「探测只跑一次」的限制，立即重扫本机/云端。
+   * 设置页「重新探测」——绕过「探测只跑一次」的限制，立即重扫本机。
    * 与启动时一样，显式配置优先：只有在没有可用 provider 时才值得点。
    * 探测失败不清掉现有 provider（宁可保持现状，也不要让用户点一下把语义路弄没）。
    */
-  async rediscoverEmbedding(): Promise<{ ok: boolean; message: string; status?: string }> {
+  async rediscoverEmbedding(): Promise<{ ok: boolean; persisted?: boolean; message: string; status?: string }> {
     if (this.env.readonly) return { ok: false, message: "记忆库处于只读模式，无法探测 embedding 服务" };
+    const epoch = ++this.embeddingEpoch;
     this.embeddingDiscoveryStatus = { status: "pending" };
     let found: DiscoveredEmbeddingConfig | null = null;
     try {
-      found = await discoverEmbeddingConfig({});
+      const env = { ...process.env };
+      if (!env.MEMWEAVE_EMBEDDING_DISCOVERY) env.MEMWEAVE_EMBEDDING_DISCOVERY = "1";
+      found = await discoverEmbeddingConfig({ env });
     } catch (e) {
       const message = String(e);
       this.embeddingDiscoveryStatus = { status: "failed", message };
       return { ok: false, message };
     }
+    if (epoch !== this.embeddingEpoch) return { ok: false, message: "配置已变更" };
     if (!found) {
       this.embeddingDiscoveryStatus = { status: "none", message: "no embedding endpoint found" };
-      return { ok: false, message: "未发现本机 embedding 服务；装好 Ollama / LM Studio 或设置 OPENAI_API_KEY 后重试", status: "none" };
+      return { ok: false, message: "未发现本机 embedding 服务；装好 Ollama / LM Studio 后重试", status: "none" };
     }
     const applied = this.configureEmbedding(found);
     this.embeddingDiscoveryStatus = applied.ok
       ? { status: "found", source: found.source }
       : { status: "failed", message: applied.message };
-    if (applied.ok) this.persistSettings({ embedding: found });
-    return { ok: applied.ok, message: applied.message, status: found.source };
+    return { ok: applied.ok, persisted: applied.ok && this.persistEmbeddingSettings(found), message: applied.message, status: found.source };
   }
 
   /**
-   * 自动装配 embedding —— 本机优先（Ollama / LM Studio），云兜底（OpenAI 兼容）。
+   * 自动装配 embedding —— 仅回环（Ollama / LM Studio）。
    * 只在「用户没有显式配置」时由 `openService` 触发；显式配置（包括显式关闭）
    * 一律优先。发现失败不抛错，语义路退回关键词，用户仍可手动配置。
    */
@@ -3208,8 +2565,9 @@ export class WeaveService {
     opts: EmbeddingDiscoveryOptions = {},
   ): Promise<{ ok: boolean; message: string; source?: string }> {
     if (getEmbeddingProviderStore()) return { ok: true, message: "embedding provider already configured" };
-    if (this.env.readonly) return { ok: false, message: "database is readonly; embedding discovery skipped" };
+    if (this.config.embedding || this.env.readonly) return { ok: false, message: "embedding discovery skipped" };
 
+    const epoch = this.embeddingEpoch;
     this.embeddingDiscoveryStatus = { status: "pending" };
     let found: DiscoveredEmbeddingConfig | null = null;
     try {
@@ -3219,8 +2577,9 @@ export class WeaveService {
       this.embeddingDiscoveryStatus = { status: "failed", message };
       return { ok: false, message };
     }
+    if (epoch !== this.embeddingEpoch) return { ok: false, message: "配置已变更" };
     if (!found) {
-      const message = "no embedding endpoint found (local Ollama/LM Studio, or OPENAI_API_KEY)";
+      const message = "no embedding endpoint found on loopback";
       this.embeddingDiscoveryStatus = { status: "none", message };
       return { ok: false, message };
     }
@@ -3254,7 +2613,7 @@ export class WeaveService {
     opts: EmbeddingDiscoveryOptions = {},
   ): Promise<{ ok: boolean; message: string; source?: string }> | null {
     if (this.embeddingDiscovery) return this.embeddingDiscovery;
-    if (getEmbeddingProviderStore()) return null;
+    if (this.config.embedding || getEmbeddingProviderStore()) return null;
     if (!embeddingDiscoveryEnabled(opts.env ?? process.env)) return null;
 
     const run = this.autoConfigureEmbedding(opts);
@@ -3383,11 +2742,7 @@ export class WeaveService {
   }
 
   /** 更新 embedding 配置（检测是否需要重建） */
-  updateEmbeddingConfig(config: {
-    provider: string;
-    model: string;
-    dimensions: number;
-  }): {
+  updateEmbeddingConfig(config: Parameters<typeof updateEmbeddingConfigStore>[1]): {
     ok: boolean;
     needsReindex: boolean;
     message: string;
@@ -3411,36 +2766,19 @@ export class WeaveService {
     }
   }
 
-  /**
-   * 同步版重建：清空向量表 + 全部重新入队 + 清 needs_reindex。
-   * `configureEmbedding` 是同步入口，不能等 async 的 `rebuildVectorIndex`；
-   * 而「换模型后清掉错维旧向量」本身不需要调 embedding，纯 SQL 就够。
-   * 消费队列仍是后台的事（下一个定时器或 flushVectorWork）。
-   * @returns 入队的条数；后端不可用 / 功能未开启时返回 0，不清任何东西
-   */
+  /** 同步创建待发布代；后台成功消费完整队列后才替换可读索引。 */
   rebuildVectorIndexNow(): number {
     try {
       if (getVectorBackend(this.env) === "disabled") return 0;
       if (!getVectorConfigStore(this.env)?.enabled) return 0;
-      clearAllVectors(this.env);
-      let enqueued = 0;
-      for (const entry of listMemory(this.env, { status: "active" })) {
-        enqueueEmbedding(this.env, entry);
-        if (entry.status === "active") enqueued += 1;
-      }
-      try {
-        this.env.db.prepare("UPDATE vector_config SET needs_reindex = 0 WHERE id = 1").run();
-      } catch {
-        // 标记清理失败不影响重建
-      }
-      return enqueued;
+      return beginRebuild(this.env);
     } catch (e) {
       this.logger?.warn?.("[Vector] sync reindex failed: " + String(e));
       return 0;
     }
   }
 
-  /** 重建向量索引（清空并重新入队所有记忆） */
+  /** 创建新一代向量索引并入队 */
   async rebuildVectorIndex(): Promise<{
     ok: boolean;
     enqueued: number;
@@ -3456,7 +2794,6 @@ export class WeaveService {
         };
       }
 
-      // 先确认功能确实开着，再清空：否则会「清完却入不了队」（enqueueEmbedding 有同样的闸门）
       if (!getVectorConfigStore(this.env)?.enabled) {
         return {
           ok: false,
@@ -3465,26 +2802,11 @@ export class WeaveService {
         };
       }
 
-      // 清空现有索引
-      await clearAllVectorsAsync(this.env);
-      
-      // 重新入队所有活跃记忆
-      let enqueued = 0;
-      for (const entry of listMemory(this.env, { status: "active" })) {
-        enqueueEmbedding(this.env, entry);
-        enqueued++;
-      }
-      // 重建已开始：清掉「需要重建」标记，否则状态页会一直提示重建
-      try {
-        this.env.db.prepare("UPDATE vector_config SET needs_reindex = 0 WHERE id = 1").run();
-      } catch {
-        // 标记清理失败不影响重建本身
-      }
-      
+      const enqueued = beginRebuild(this.env);
       return {
         ok: true,
         enqueued,
-        message: `Cleared index and enqueued ${enqueued} memories for reindexing`,
+        message: `Enqueued ${enqueued} memories for reindexing`,
       };
     } catch (e) {
       return {
@@ -3508,18 +2830,9 @@ export class WeaveService {
     const provider = getEmbeddingProviderStore();
     if (!provider || this.env.readonly) return;
     try {
-      updateEmbeddingConfigStore(this.env, {
-        provider: provider.provider,
-        model: provider.model,
-        dimensions: provider.dimensions,
-      });
+      updateEmbeddingConfigStore(this.env, provider);
       if (getVectorBackend(this.env) === "disabled") return;
-      setVectorConfig(this.env, {
-        enabled: true,
-        provider: provider.provider,
-        model: provider.model,
-        dimensions: provider.dimensions,
-      });
+      setVectorConfig(this.env, { ...provider, enabled: true });
     } catch {
       // 写回失败不影响重置本身；下次启动 configureEmbedding 会重新落库
     }
@@ -3576,6 +2889,7 @@ export class WeaveService {
           "INSERT OR IGNORE INTO import_undo (id, created_at, actor, payload, rolled_back_at) VALUES (?, ?, ?, '{}', ?)",
         ).run(handle.rollbackId, handle.at, handle.actor, invalidatedAt);
       }
+      this.env.db.exec("DELETE FROM profile_overrides");
       this.env.db.exec("DELETE FROM persona");
       this.seedBuiltinPresets();
       clearMirror(this.config.mirror);
@@ -3687,24 +3001,6 @@ export class WeaveService {
     return stats;
   }
 }
-
-/** 预设卡白名单键（MUST NOT 携带记忆） */
-const PERSONA_KEYS: Array<keyof PersonaConfig> = [
-  "enabled",
-  "selfNameByModel",
-  "selfNamePro",
-  "selfNameFlash",
-  "userName",
-  "stance",
-  "character",
-  "suffix",
-  "appearance",
-  "tone",
-  "contracts",
-  "thinkingLanguage",
-  "meta",
-  "applyNextSession",
-];
 
 export function serviceStatus(s: WeaveService): StatusReport {
   return s.status();

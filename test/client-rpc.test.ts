@@ -3,6 +3,39 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { rpc, setRpcCtx } from "../src/client/ui";
+import { readdirSync, readFileSync } from "node:fs";
+import ts from "typescript";
+import { RPC_METHODS } from "../src/host/rpc";
+
+it("界面直接调用的 RPC 均已注册，静态参数包含所有必填字段", () => {
+  const methods = new Map(RPC_METHODS.map(m => [`${m.ns}/${m.method}`, m.parameters]));
+  expect(methods.size).toBe(RPC_METHODS.length);
+  const errors: string[] = [];
+  const checked = new Set<string>();
+  for (const name of readdirSync('src/client', { recursive: true, encoding: 'utf8' }).filter(f => f.endsWith('.ts'))) {
+    const source = ts.createSourceFile(name, readFileSync(`src/client/${name}`, 'utf8'), ts.ScriptTarget.Latest, true);
+    function visit(node: ts.Node) {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'rpc') {
+        const [id, args] = node.arguments;
+        if (id && ts.isStringLiteralLike(id)) {
+          const spec = methods.get(id.text);
+          const where = `${name}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1} ${id.text}`;
+          if (!spec) errors.push(`${where}: 未注册`);
+          else for (const branch of args && ts.isConditionalExpression(args) ? [args.whenTrue, args.whenFalse] : [args]) {
+            if (branch && (!ts.isObjectLiteralExpression(branch) || branch.properties.some(ts.isSpreadAssignment))) continue;
+            checked.add(id.text);
+            const keys = new Set(branch?.properties.map(p => p.name?.getText().replace(/^['"]|['"]$/g, '')));
+            for (const key of spec.required ?? []) if (!keys.has(key)) errors.push(`${where}: 缺少 ${key}`);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+  expect(errors).toEqual([]);
+  expect(checked.has('backup/restore')).toBe(true);
+});
 
 afterEach(() => setRpcCtx(null));
 

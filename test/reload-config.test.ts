@@ -143,8 +143,9 @@ describe("reload：人格段位重装配", () => {
 describe("config：附录 A 配置面全部接线", () => {
   it("缺省值与附录 A 精确一致", () => {
     const c = service.config;
-    expect(c.memory.hitTopK).toBe(5);
-    expect(c.recall.routes).toEqual(["keyword", "link"]);
+    expect(c.memory.hitTopK).toBe(8);
+    expect(c.budget).toMatchObject({ snapshotMaxChars: 6000, deltaMaxChars: 1800, recallMaxChars: 2000, recallMaxItems: 8, totalWarnChars: 10000 });
+    expect(c.recall.routes).toEqual(["keyword", "link", "semantic"]);
     expect(c.recall.rrfK).toBe(60);
     expect(c.recall.weights).toEqual({ keyword: 1, semantic: 0.8, link: 0.5 });
     expect(c.lifecycle.halfLifeDays).toEqual({

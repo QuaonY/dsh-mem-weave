@@ -107,7 +107,7 @@ describe("embedding HTTP provider", () => {
     await expect(provider.generate("x")).rejects.toThrow(/dimension mismatch: expected 3, got 2/);
   });
 
-  it("非 2xx 抛 EmbeddingHttpError，带状态码与截断原因，且不泄露 API key", async () => {
+  it("非 2xx 抛 EmbeddingHttpError，只带状态码，且不泄露 API key", async () => {
     const provider = createHttpEmbeddingProvider(
       cfg({ fetchImpl: async () => new Response("bad request: model not found", { status: 400 }) }),
     );
@@ -121,7 +121,7 @@ describe("embedding HTTP provider", () => {
     const err = caught as EmbeddingHttpError;
     expect(err.status).toBe(400);
     expect(err.message).toContain("HTTP 400");
-    expect(err.message).toContain("model not found");
+    expect(err.message).not.toContain("model not found");
     expect(err.message).not.toContain("sk-test-secret");
   });
 

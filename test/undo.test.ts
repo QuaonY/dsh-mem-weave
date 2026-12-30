@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { invokeRpc } from "../src/host/rpc";
 import { openService } from "../src/host/index";
 import type { WeaveService } from "../src/host/service";
-import { appendUndo, type UndoRow } from "../src/store/dao";
+import { appendUndo, getStoredMemory, type UndoRow } from "../src/store/dao";
 import type { WeaveEnv } from "../src/store/db";
 
 const DAY_MS = 86400000;
@@ -117,6 +117,35 @@ describe("undo：撤销台账", () => {
     expect(JSON.stringify(result)).not.toContain("private-member");
   });
 
+  it("遗忘后同范围重写：拒绝恢复且保留后写和撤销记录", async () => {
+    const input = { level: "fact" as const, content: "项目例会安排在周三", project: "alpha" };
+    const old = (await service.remember(input, "human")).id!;
+    await service.forget(old, "human");
+    const undo = rowOf("memory.forget");
+    const next = (await service.remember(input, "human")).id!;
+    const saved = getStoredMemory(env, next);
+    expect(saved?.status).toBe("active");
+    expect(await service.undo(undo.id, "human")).toMatchObject({ ok: false, code: "E_CAS" });
+    expect(getStoredMemory(env, old)).toBeNull();
+    expect(getStoredMemory(env, next)).toEqual(saved);
+    expect(service.undoList().map(u => u.id)).toContain(undo.id);
+  });
+
+  it("候选新建：实际编辑阻止撤销，撤回编辑后可撤销写入", async () => {
+    const content = "提交前运行格式校验";
+    const candidate = (await service.remember({ level: "rules", content }, "agent")).id!;
+    expect((await service.decideCandidate(candidate, "accepted", "human")).ok).toBe(true);
+    const write = rowOf("memory.write");
+    const id = write.target;
+    expect((await service.revise(id, { content: "提交前运行单元测试" }, "human")).ok).toBe(true);
+    expect(await service.undo(write.id)).toMatchObject({ ok: false, code: "E_CAS" });
+    expect(service.getMemory(id)?.status).toBe("active");
+    expect((await service.undo(rowOf("memory.update").id)).ok).toBe(true);
+    expect(service.getMemory(id)?.content).toBe(content);
+    expect((await service.undo(write.id)).ok).toBe(true);
+    expect(service.getMemory(id)?.status).toBe("archived");
+  });
+
   it("裁决与落地同事务；故障不产生写入，重试只允许一次", async () => {
     const id = (await service.remember({ level: "rules", content: "提交前检查格式" }, "agent")).id!;
     env.db.exec("CREATE TEMP TRIGGER fail_undo BEFORE INSERT ON undo_log BEGIN SELECT RAISE(ABORT, 'fail'); END");
@@ -173,6 +202,9 @@ describe("undo：撤销台账", () => {
     expect(un1.ok).toBe(true);
     expect(service.getMemory(id)?.status).toBe("active");
 
+    await service.restore(id, "human");
+    expect(service.undoList().some(row => row.action === "memory.restore")).toBe(false);
+    await service.archive(id, "human");
     await service.restore(id, "human");
     expect(service.getMemory(id)?.status).toBe("active");
     await service.archive(id, "human");
@@ -231,7 +263,9 @@ describe("undo：撤销台账", () => {
 
     const un = await service.undo(rowOf("dream.merge").id, "human");
     expect(un.ok).toBe(true);
-    expect(service.getMemory(topicId)?.status).toBe("archived");
+    expect(getStoredMemory(env, topicId)?.status).toBe("archived");
+    expect(service.snapshotItems().map(e => e.id)).not.toContain(topicId);
+    expect(service.recall(getStoredMemory(env, topicId)!.content).map(h => h.id)).not.toContain(topicId);
     expect(service.getMemory(String(a.id))?.status).toBe("active");
     expect(service.getMemory(String(b.id))?.status).toBe("active");
   });

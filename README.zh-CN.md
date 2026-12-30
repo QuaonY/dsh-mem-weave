@@ -2,140 +2,117 @@
 
 中文 · [English](./README.md)
 
-**v1.0.5** · MIT · Node ≥ 22.13 · 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的记忆与人格插件
+面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的记忆与人格插件 · [MITNC-1.1](./LICENSE) · 源码可见
 
-忆织是给 DSH 装上记忆的插件。装一次，AI 就会记住你是谁、你们在做什么项目、它踩过什么坑、答应过你什么事。开新会话不用重新认识你。
+忆织是给 DSH 装上记忆的插件。你习惯什么样的回答、你们在做什么项目、上次踩过什么坑、它答应过你什么事，都可以留到下一次对话。开新会话，不用再从头介绍自己。
 
 ## 界面截图
 
 <p align="center">
-  <img src="./docs/images/overview.png" width="32%" alt="总览：运行状态、待处理事项与各层记忆">
-  <img src="./docs/images/persona.png" width="32%" alt="人格：模型档位、预设卡与实时预览">
-  <img src="./docs/images/advanced.png" width="32%" alt="高级：召回权重与质量开关">
+  <img src="./docs/images/overview.png" width="32%" alt="总览：记忆数量、待处理事项与分层统计">
+  <img src="./docs/images/persona.png" width="32%" alt="AI 人格：会话覆盖、自称、用户称呼与立场设定">
+  <img src="./docs/images/advanced.png" width="32%" alt="高级设置：召回权重、相似度与自动关联">
 </p>
 
 ## 亮点
 
-- **每轮只带用得上的记忆**：注入按段设上限，记忆库变大也不会线性增长。
-- **像人一样遗忘**：不常用的慢慢淡出，常用的越记越牢，你本人的信息永远不会忘。
-- **你说了算**：AI 只能写记忆、提建议；改人格、改规则、处理冲突、永久删除只能由你来做。
-- **纠正后能撤销**：同一范围、同一语义键只匹配一条未冻结的普通记忆时，低风险纠正默认原位更新。可在「治理与审计」撤销（默认 24 小时内）。待审候选和冻结的冲突由你在「候选与冲突」处理，严格模式仍需审批。
-- **自动记忆**：默认 `write.autoMemory=true`，可单独设为 `false`，不影响 AI 工具。只识别少量中文表述，记录长期偏好（回复语言、回复风格、默认编辑器）和具名项目的包管理器。只保存规范化结果，不保存原始对话。只有明确要求撤回时，才会撤回自动记录的偏好。
-- **首轮就能召回**：新会话除了首轮快照，还能在召回预算内带上与当前问题相关的记忆。
-- **记得约定和日子**：到期的约定、生日、纪念日、农历节日会提前想起来。
-- **数据在本机**：一个 SQLite 文件，不上传、不要账号，默认不连外部服务（除非你自己配置 embedding 服务）；可一键备份，可选加密。
-- **装完即用**：没有运行时依赖。包内自带五平台的 sqlite-vec 扩展、本地模型推理组件（transformers + onnxruntime）与 vectra，安装包约 70 MB；模型权重首次使用时才下载。
+- **换个会话，接着聊**：新会话的第一句话就能找回相关记忆，不必先聊几轮让 AI 想起来。
+- **每轮只带用得上的记忆**：开场带一份快照，后面补上变化和当前问题需要的内容，不把整个记忆库塞进每一次对话。
+- **像人一样遗忘**：不常用的慢慢淡出，常用的越记越牢。时间衰减改变排序，不会删掉原文。
+- **分得清你和你的项目**：回复习惯可以跨会话沿用，项目约定则按范围查找。两个项目用了不同的包管理器，不必二选一。
+- **记错了，改得回来**：明确的低风险纠正可以直接更新。有歧义的留给你判断，近期操作有审计记录，支持撤销的操作默认可在 24 小时内回退。
+- **记得约定和日子**：临近到期的约定、生日、纪念日和农历节日，都可以在对话里提前提醒。
+- **有自己的说话方式**：称呼、语气、形象和相处契约都能调整，也能只给某个会话换一套人格。
+- **数据留在本机**：记忆保存在 SQLite 中，支持备份、校验和加密。安装包自带本地推理组件，使用本地语义模型时再下载或导入权重。
 
 ## 它是怎么做到的
 
+### 什么值得记住
+
+「以后用中文回复」和「这次用中文回复」只差两个字，意思却不同。忆织默认用本地规则识别简短、明确的中文陈述，区分长期偏好和临时要求。对话结束后，还会补查像「请记住：以后用中文回复；以后回复简洁」这样的多条请求，不会为每一轮对话另开一次模型调用。
+
+记忆按用途分成七层：人格与关系、用户信息、规则、项目、事实、经验教训和话题。人格决定它怎么和你说话，记忆则提供这次回答用得上的背景。
+
 ### 像人一样遗忘
 
-遗忘只影响记忆排第几，不删数据。
+不同的记忆，淡忘的速度也不同。话题的默认半衰期是 30 天，事实 90 天，项目 180 天，用户信息、关系和经验教训 365 天，规则不随时间衰减。**半衰期不是保质期。**
 
-- **会淡忘**：按层设半衰期——话题 30 天、事实 90 天、项目 180 天、你本人的信息与教训 365 天、规则不衰减。
-- **越用越牢**：经常命中的记忆，半衰期最多延长到 8 倍。
-- **不翻来覆去**：短时间内反复命中会被降权，给别的记忆让位置。
-- **归纳保留原文**：归纳覆盖不足时，默认跳过本次归纳，保留原条目；严格策略下则提交人工审批。
+经常用到的记忆会得到加强。短时间里反复出现的相似内容会适当让位，给其他线索留出空间。后台整理可以把零散记录归纳成摘要；如果摘要不足以覆盖原意，默认保留原条目。
 
-### 该记住的不会忘
+### 换个说法，也能找回来
 
-- **你是谁**：偏好、习惯、身份、规则、关系每次开会话都带上，永远不会被收起。
-- **在做的项目**：只要项目还在推进，它的约定一条都不会被收起。
-- **没到期的约定和纪念日**：一直保留，到日子就会想起。
+比如你曾经说「Atlas 项目统一使用 pnpm」，下次问「这个项目怎么装依赖？」时，问题里没有 `pnpm`，但项目范围、语义相似度和关联记录都能帮助找到那条约定。
 
-### 检索怎么做的
-
-```
-FTS5 前置候选 → 关键词(BM25) + 语义 + 链接扩展 → RRF 融合
-             → 时间衰减（带下限）→ 去同质 → 反刍抑制 → top-k
+```text
+全文初选（FTS5） → 关键词评分（BM25）┐
+语义相似度、关联记忆、日历和检索词 ──┴→ 排名融合（RRF）→ 时间衰减与去重 → 按预算注入
 ```
 
-每条结果带命中原因与衰减系数，界面里能看；语义路需要在界面「高级」开启向量开关并配置 embedding 服务，没配置时只走关键词。启动时只会探测本机 `127.0.0.1` 上的 Ollama / LM Studio，设 `MEMWEAVE_EMBEDDING_DISCOVERY=0` 可完全关闭。向量后端按 `sqlite-vec → vectra → builtin` 分层，任一环失败都退回关键词，不会让检索不可用。
+语义检索优先使用本机已有的兼容模型。没有可用模型时，关键词和关联检索仍然可用。想知道 AI 这次究竟看到了什么，可以在「治理 → 注入与预算」查看对应会话的注入明细。
 
 ## 安装
 
-需要 DSH；不用另装 Node.js，DSH 自带的即可（要求 Node ≥ 22.13）。
+从 [GitHub Releases](https://github.com/QuaonY/dsh-mem-weave/releases) 或 [CNB 发行页](https://cnb.cool/QuaonY/dsh-mem-weave/-/releases) 下载安装包。DSH 桌面版自带 Node.js，兼容要求见 [package.json](./package.json) 的 `engines` 字段。
 
-```bash
-dsh plugin --profile desktop add https://github.com/QuaonY/dsh-mem-weave/releases/download/v1.0.5/dsh-mem-weave-1.0.5.tgz
+将示例路径换成下载的 `.tgz` 完整路径，安装后重启 DSH：
+
+```powershell
+dsh plugin --profile desktop add "file:D:/Downloads/dsh-mem-weave.tgz"
 ```
 
-`--profile` 填你在用的 profile，桌面端一般是 `desktop`，网页版是 `web`。tgz 已下载到本地时可以直接给路径：
-
-```bash
-dsh plugin --profile desktop add file:<tgz 的完整路径>
-```
-
-装完重启 DSH，默认配置就能用。卸载把 `add` 换成 `remove dsh-mem-weave`。
-
-仓库同时镜像在 CNB：<https://cnb.cool/QuaonY/dsh-mem-weave>。
-
-记忆库默认在 `$DSH_HOME/memweave/memweave.db`，可以在界面「备份 → 存储位置」迁移。
+`desktop` 是桌面端常用的配置环境，使用其他环境时请替换为对应的 profile。卸载使用 `dsh plugin --profile desktop remove dsh-mem-weave`。
 
 ## 用起来
 
-- **五组导航、九个页面**：总览、人格、记忆、治理、设置。用户画像在人格下，候选与冲突在记忆下，注入与预算在治理下，备份与恢复和高级设置在设置下。每轮对话结束后会提示这轮记了什么。
-- **两套原创人格**：小满（傲娇、话多）、林禾·夜班修理铺（安静、话少）。人格可编辑、可预览、可回滚，也能应用预设。
-- **22 个 `weave_*` 工具**：覆盖写入、检索、整理、治理、人格与画像；涉及人格、规则与裁决的操作只读或直接拒绝。
-- **对话内命令**：`/weave status | reload | preset <id> | strict on|off | dream`，不消耗 token。
-- **配置**：写在 `$DSH_HOME/config.json` 的插件配置里，全部键可缺省。
+试着告诉 AI「我的默认编辑器是 Vim」，然后新开一个会话问「我平时用哪个编辑器？」。点击输入框下方的记忆状态栏，可以看到最近注入了几条记忆、用了多少字、检索花了多久。
 
-界面用法、常用配置键、环境变量、工具说明与常见问题见 [docs/USAGE.md](./docs/USAGE.md)；分层与注入机制见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+### 常用功能
+
+- **总览**：查看各层记忆、待处理事项和后台队列。
+- **人格**：选择小满（傲娇、话多）或林禾·夜班修理铺（安静、话少），也可以自己编辑、预览、回滚人格。用户画像可以查看依据，单独决定是否在首轮注入。
+- **记忆**：搜索、编辑、归档记忆，处理待审候选与冲突。
+- **治理**：查看审计与撤销记录，对照实际注入明细调整预算。
+- **设置**：管理备份、存储位置、检索和更新。默认在启动时及之后每 12 小时检查稳定版，下载和安装需要你确认。
+
+对话中可以直接输入 `/weave status` 查看状态，或用 `/weave dream` 触发整理。AI 还可以通过 `weave_*` 工具记忆、查找和归纳信息。完整命令和配置见[使用指南](./docs/USAGE.md)。
 
 ## 安全与隐私
 
-- 界面里的写入、裁决、设置操作只允许人来做；AI 调用固定以 `agent` 身份执行，越权返回 `E_PERM`。
-- 这条限制依赖宿主不让 AI 或其他插件直接调用本插件的远程接口。
-- 密钥、令牌、密码写入即拦；手机号、邮箱、身份证等八类敏感信息默认字段级脱敏后才进入注入，且不进向量索引。
-- 数据库、日志、镜像目录只能在配置文件里改，界面与远程调用改不了。
-- 注入前清理特殊括号与换行，防止伪造段落；日志不记录记忆正文。
-- 备份可加密（AES-256-GCM + scrypt），篡改或口令错误直接失败。
-
-细节与已知边界见 [docs/PRIVACY.md](./docs/PRIVACY.md)。
+- 主库默认位于 `$DSH_HOME/memweave/memweave.db`。迁移前建议先备份并校验；复制后到重启前的新写入仍留在原库。
+- 自动记忆、会话原文索引和事实版本历史相互独立。原文索引默认开启，窗口为 90 天；事实历史需要主动启用，不能补录启用前或停用期间的变化。
+- 插件会检查敏感信息。被注入的内容会进入 DSH 的模型上下文；若配置外部向量服务，查询和记忆正文可能发送到该服务。界面填写的 API Key 仅本次运行使用。
+- 备份可用 AES-256-GCM 加密，密钥由你保管。检查更新和下载模型需要联网。更多细节见[隐私与安全](./docs/PRIVACY.md)。
 
 ## 开发
 
 ```bash
-pnpm install
-pnpm build          # 构建 lib/（含 lib/native、lib/vendor）
+pnpm install --frozen-lockfile
+pnpm build          # 构建宿主、客户端和随包运行库
 pnpm typecheck
-pnpm test:coverage  # 带覆盖率门禁
-pnpm test:scale     # 规模基准（1k / 10k，需本地数据集）
-pnpm conformance    # 出厂状态零注入自检
-pnpm bench:guard    # 检索指标护栏（需本地数据集）
-pnpm weave status   # 命令行运维
-npm pack            # 打本地 tgz
+pnpm test:coverage  # 全量测试与覆盖率检查
+pnpm test:scale     # 规模基准
+pnpm conformance    # 空库注入一致性检查
+npm pack            # 生成本地安装包
 ```
 
-| 目录 | 内容 |
-| --- | --- |
-| `src/core` | 渲染、分词、打分、日历 |
-| `src/store` | 数据库、写入把关、检索、整理、备份 |
-| `src/host` | 插件入口、服务、AI 工具 |
-| `src/client` | 界面 |
-| `src/privacy` | 敏感检测与脱敏 |
-| `src/presets` | 内置人格 |
-| `test` | 测试与召回基准（基准套件在 `test/bench`） |
-
-随包依赖的版本固定在 `scripts/vendor-pins.mjs`；发布由 `.github/workflows/release.yml` 完成，tag 必须与 `package.json` 的版本一致。
+`src/core` 负责渲染与评分，`src/store` 负责存储和索引，`src/host` 对接 DSH，`src/client` 提供界面。测试和召回基准位于 `test/`，随包依赖版本见 [vendor-pins.mjs](./scripts/vendor-pins.mjs)。
 
 ## 文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [docs/USAGE.md](./docs/USAGE.md) | 安装、常用配置键、环境变量、界面、工具、命令行、常见问题 |
-| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 分层、三段注入、检索流水线、写入治理、整理与数据存放 |
-| [docs/PRIVACY.md](./docs/PRIVACY.md) | 敏感信息处理、权限边界、备份加密、已知边界 |
-| [CHANGELOG.md](./CHANGELOG.md) | 各已发布版本说明（发布正文取自对应版本段） |
-| [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) | 第三方组件与许可证 |
+[文档索引](./docs/README.md) · [使用与配置](./docs/USAGE.md) · [架构与工作机制](./docs/ARCHITECTURE.md) · [隐私与安全](./docs/PRIVACY.md) · [更新日志](./CHANGELOG.md) · [第三方许可](./THIRD_PARTY_NOTICES.md)
 
 ## 相关链接
 
-- **DeepSeek Harness 官方** — <https://github.com/deepseek-ai/deepseek-harness>
-- **本项目** — [GitHub](https://github.com/QuaonY/dsh-mem-weave) · [CNB 镜像](https://cnb.cool/QuaonY/dsh-mem-weave)
-- **问题反馈** — <https://github.com/QuaonY/dsh-mem-weave/issues>
-- **作者** — Quaon
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) · [GitHub](https://github.com/QuaonY/dsh-mem-weave) · [CNB 镜像](https://cnb.cool/QuaonY/dsh-mem-weave) · [问题反馈](https://github.com/QuaonY/dsh-mem-weave/issues)
 
 ## 许可
 
-[MIT](./LICENSE) © 2026 Quaon
+忆织自有代码和文档采用 [MIT + No Capture License（MITNC-1.1）](./LICENSE)。这是**源码可见许可**，不是标准 MIT，也不属于 OSI 定义的开源许可。
+
+**能否商用？** NC 指 No Capture，不是 NonCommercial。未被第 2 节排除的使用者可在遵守条款的前提下使用、修改、分发和销售本项目。
+
+**分发修改版时要保留什么？** 按第 1 节保留版权声明、完整许可正文、`LicenseRef-MITNC-1.1` 和相关署名及权利管理标识。受许可约束的修改版在再分发或再许可时仍受原条款约束。
+
+此前按 MIT 分发的副本仍适用 MIT。[第三方组件](./THIRD_PARTY_NOTICES.md)沿用各自的许可证。有关 AI 服务和衍生产物的适用范围，以[完整许可正文](./LICENSE)为准。
+
+版权所有 © 2026 Quaon

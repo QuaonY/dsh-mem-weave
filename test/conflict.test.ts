@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureSchema } from "../src/store/migrate";
+import { insertMemory, newId } from "../src/store/dao";
+import { contentHash } from "../src/core/hash";
 
 import { openService } from "../src/host/index";
 import type { WeaveService } from "../src/host/service";
@@ -42,6 +44,52 @@ describe("候选绝对有效期", () => {
     expect(service.listMemory({ level: "user" })[0].validTo).toBeNull();
   });
 
+  it("并发提案和裁决只生效一次；受保护多值不冻结，修订不能制造同义重复", async () => {
+    const save = (content: string) => service.remember({ level: "user", semanticKey: "user.likes", content, autoAccept: false }, "agent");
+    const [a, b] = await Promise.all([save("用户喜欢茶"), save("用户喜欢茶")]);
+    expect(a.id).toBe(b.id);
+    expect(service.listCandidates("pending")).toHaveLength(1);
+    const results = await Promise.all([a, b].map(x => service.decideCandidate(x.id!, "accepted", "human")));
+    expect(results.filter(r => r.ok)).toHaveLength(1);
+    const coffee = await save("用户还喜欢咖啡");
+    expect(coffee.verdict).toBe("pending");
+    expect((await service.decideCandidate(coffee.id!, "accepted", "human")).ok).toBe(true);
+    expect((await save("我也喜欢茶")).deduped).toBe(true);
+    const entries = service.listMemory({ level: "user" });
+    expect(entries).toHaveLength(2);
+    const target = entries.find(e => e.content.includes("咖啡"))!;
+    expect((await service.revise(target.id, { content: "用户也喜欢茶" }, "human")).code).toBe("E_DUP");
+    expect(service.listConflicts("open")).toHaveLength(0);
+    expect(service.audit({ action: "candidate.decide" })).toHaveLength(2);
+  });
+
+  it("重复冻结复用冲突，提名后范围变化阻止归档和裁决审计", async () => {
+    const original = await service.remember(base, "human");
+    const freeze = () => service.remember({ ...base, content: "默认编辑器 Vim", autoAccept: false }, "agent");
+    const [a, b] = await Promise.all([freeze(), freeze()]);
+    expect(a.conflictId).toBe(b.conflictId);
+    expect(service.listConflicts("open")).toHaveLength(1);
+    const winner = service.listCandidates("frozen")[0];
+    expect((await service.revise(original.id!, { section: "manual" }, "human")).ok).toBe(true);
+    expect(service.resolveConflict(a.conflictId!, winner.id, "human").code).toBe("E_CAS");
+    expect(service.getMemory(original.id!)?.status).toBe("active");
+    expect(service.audit({ action: "conflict.resolve" })).toHaveLength(0);
+    expect(service.listCandidates("frozen")).toHaveLength(1);
+  });
+
+  it("到期修订审批及跨范围合并不消耗提案", async () => {
+    const original = await service.remember(base, "human");
+    const other = await service.remember({ ...base, project: "other" }, "human");
+    const validTo = Date.now() + 60000;
+    const id = service.proposeRevise(service.getMemory(original.id!)!, { content: "默认编辑器 Vim", validTo }, "agent");
+    expect((await service.decideCandidate(id, "merged", "human", other.id)).code).toBe("E_VALID");
+    vi.spyOn(Date, "now").mockReturnValue(validTo);
+    expect((await service.decideCandidate(id, "accepted", "human")).code).toBe("E_VALID");
+    expect(service.getMemory(original.id!)?.content).toBe(base.content);
+    expect(service.audit({ action: "candidate.decide" })).toHaveLength(0);
+    expect(service.listCandidates("pending")[0].id).toBe(id);
+  });
+
   for (const mode of ["审批", "裁决"]) {
     it.each(["有效", "到期", "同正文不同期限"])(`${mode}：%s`, async scenario => {
       const validTo = Date.now() + 60000;
@@ -52,7 +100,11 @@ describe("候选绝对有效期", () => {
       const verdict = old ? "frozen" : "pending";
       const cand = service.listCandidates(verdict).find(c => c.id !== other?.id)!;
       expect(cand.validTo).toBe(validTo);
-      if (other) expect((await service.decideCandidate(other.id!, "accepted", "human")).ok).toBe(true);
+      if (other && old) {
+        // 新审批不能再制造同键双活；直接构造旧库已有的不同期限占位。
+        expect(await service.decideCandidate(other.id!, "accepted", "human")).toMatchObject({ ok: false, code: "E_CONFLICT" });
+        insertMemory(env, { ...service.getMemory(old.id!)!, id: newId(), content: base.content, hash: contentHash(base.content) });
+      } else if (other) expect((await service.decideCandidate(other.id!, "accepted", "human")).ok).toBe(true);
       vi.spyOn(Date, "now").mockReturnValue(scenario === "到期" ? validTo : validTo - 1000);
       const result = old ? service.resolveConflict(out.conflictId!, cand.id, "human")
         : await service.decideCandidate(cand.id, "accepted", "human");

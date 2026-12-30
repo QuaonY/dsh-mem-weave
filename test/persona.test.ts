@@ -27,8 +27,8 @@ describe("多模型 Persona", () => {
     assert.equal(merged.stance, globalPersona.stance);
   });
 
-  it("默认配置是关闭的", () => {
-    assert.equal(DEFAULT_MULTI_PERSONA_CONFIG.enabled, false);
+  it("默认支持会话人格，未设置覆盖时仍沿用全局人格", () => {
+    assert.equal(DEFAULT_MULTI_PERSONA_CONFIG.enabled, true);
     assert.ok(DEFAULT_MULTI_PERSONA_CONFIG.defaultTTL > 0);
   });
 

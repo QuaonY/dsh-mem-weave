@@ -149,11 +149,11 @@ export interface BudgetConfig {
 }
 
 export const DEFAULT_BUDGET: BudgetConfig = {
-  snapshotMaxChars: 4000,
-  deltaMaxChars: 1200,
-  recallMaxChars: 900,
-  recallMaxItems: 5,
-  totalWarnChars: 6000,
+  snapshotMaxChars: 6000,
+  deltaMaxChars: 1800,
+  recallMaxChars: 2000,
+  recallMaxItems: 8,
+  totalWarnChars: 10000,
   personaWarnOnly: true,
 };
 

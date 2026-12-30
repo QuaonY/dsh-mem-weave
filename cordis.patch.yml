@@ -12,13 +12,9 @@
           applyNextSession: true
           order: auto
         memory:
-          snapshotMaxChars: 4000
-          deltaMaxChars: 1200
-          recallMaxChars: 900
-          recallMaxItems: 5
-          hitTopK: 5
+          hitTopK: 8
         recall:
-          routes: [keyword, link]
+          routes: [keyword, link, semantic]
           rrfK: 60
           weights:
             keyword: 1.0
@@ -51,8 +47,12 @@
           rebuildDebounceMs: 60000
           maxFileKb: 25
         quote:
-          enabled: false
+          enabled: true
           indexDays: 90
         budget:
-          totalWarnChars: 6000
+          snapshotMaxChars: 6000
+          deltaMaxChars: 1800
+          recallMaxChars: 2000
+          recallMaxItems: 8
+          totalWarnChars: 10000
           personaWarnOnly: true

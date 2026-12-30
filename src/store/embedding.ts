@@ -12,11 +12,14 @@
  */
 
 import type { EmbeddingProvider } from "./vector";
+import { embeddingFingerprint, type EmbeddingIdentity } from "./vector-generation";
 import { getLocalModel } from "./local-model";
 
 /** 配置项；`openService` 从插件配置读出后传进来 */
-export interface HttpEmbeddingConfig {
-  /** 显式开关；`false` 时不建 provider（缺省视为开启，只要 baseUrl/model/dimensions 齐全） */
+export interface HttpEmbeddingConfig extends Omit<EmbeddingIdentity, "fingerprint"> {
+  /** 仅手动保存产生 manual；旧发现记录保留原值。 */
+  source?: string;
+  /** 显式关闭优先于已保存的地址和模型。 */
   enabled?: boolean;
   /** 例如 `https://api.openai.com/v1`、`http://127.0.0.1:11434/api` */
   baseUrl: string;
@@ -54,6 +57,7 @@ export function resolveEmbeddingConfig(
   if (cfg.provider === "local-model") {
     const dims = Number(cfg.dimensions);
     const spec = getLocalModel(cfg.model);
+    if ((cfg.model && cfg.model !== spec.id) || (cfg.dimensions != null && dims !== spec.dimensions)) return null;
     return {
       baseUrl: "",
       model: spec.id,
@@ -67,10 +71,12 @@ export function resolveEmbeddingConfig(
   const dimensions = Number(cfg.dimensions);
   if (!baseUrl || !model || !Number.isFinite(dimensions) || dimensions <= 0) return null;
   return {
+    ...cfg,
     baseUrl,
     model,
     dimensions: Math.floor(dimensions),
-    apiKey: cfg.apiKey || env.MEMWEAVE_EMBEDDING_API_KEY || env.OPENAI_API_KEY || undefined,
+    apiKey: cfg.apiKey || (cfg.source || isLoopbackEmbeddingUrl(baseUrl) ? undefined :
+      env.MEMWEAVE_EMBEDDING_API_KEY || env.OPENAI_API_KEY || undefined),
     provider: cfg.provider || "openai-compatible",
     timeoutMs: cfg.timeoutMs ?? 10000,
     fetchImpl: cfg.fetchImpl,
@@ -79,8 +85,9 @@ export function resolveEmbeddingConfig(
 
 /** 把 baseUrl 收敛成 embeddings 端点：已带路径就不再拼 */
 export function embeddingEndpoint(baseUrl: string): string {
-  const base = baseUrl.trim().replace(/\/+$/, "");
-  return /\/embeddings$/.test(base) ? base : base + "/embeddings";
+  const [path, suffix] = baseUrl.trim().split(/(?=[?#])(.+)/, 2);
+  const base = path.replace(/\/+$/, "");
+  return (/\/embeddings$/.test(base) ? base : base + "/embeddings") + (suffix ?? "");
 }
 
 /** 把 baseUrl 收敛成 OpenAI 兼容的 models 端点 */
@@ -100,7 +107,7 @@ function pickVector(payload: unknown): number[] | null {
     rec.embedding,
   ];
   for (const c of candidates) {
-    if (Array.isArray(c)) return c.map((n) => Number(n));
+    if (Array.isArray(c) && c.every(n => typeof n === "number" && Number.isFinite(Math.fround(n)))) return c;
   }
   return null;
 }
@@ -144,6 +151,8 @@ export function createLocalHashEmbeddingProvider(dimensions = LOCAL_HASH_DIMENSI
     dimensions: dims,
     provider: LOCAL_HASH_PROVIDER,
     model: LOCAL_HASH_MODEL,
+    fingerprint: embeddingFingerprint({ dimensions: dims, provider: LOCAL_HASH_PROVIDER, model: LOCAL_HASH_MODEL,
+      normalize: true, preprocessing: "lower-latin-cjk-bigram-fnv1a-v1" })!,
     async generate(text: string): Promise<Float32Array> {
       const vec = new Float32Array(dims);
       const raw = String(text ?? "").toLowerCase();
@@ -180,7 +189,7 @@ export function createLocalHashEmbeddingProvider(dimensions = LOCAL_HASH_DIMENSI
  * - 维度与配置不一致（宁可失败，也不把错维向量写进索引）；
  * - 超时 / 网络错误。
  */
-export function createHttpEmbeddingProvider(cfg: HttpEmbeddingConfig): EmbeddingProvider {
+export function createHttpEmbeddingProvider(cfg: HttpEmbeddingConfig): EmbeddingProvider & { dispose(): void } {
   const endpoint = embeddingEndpoint(cfg.baseUrl);
   const doFetch = cfg.fetchImpl ?? globalThis.fetch;
   if (typeof doFetch !== "function") {
@@ -188,12 +197,16 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingConfig): Embedding
   }
   const dimensions = cfg.dimensions;
   const timeoutMs = cfg.timeoutMs ?? 10000;
+  const lifetime = new AbortController();
 
   return {
     dimensions,
     provider: cfg.provider || "openai-compatible",
+    fingerprint: embeddingFingerprint({ ...cfg, provider: cfg.provider || "openai-compatible", preprocessing: cfg.preprocessing ?? "raw-v1" })!,
     model: cfg.model,
+    dispose() { lifetime.abort(); },
     async generate(text: string): Promise<Float32Array> {
+      if (lifetime.signal.aborted) throw new Error("embedding provider disabled");
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -204,29 +217,22 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingConfig): Embedding
         try {
           res = await doFetch(endpoint, {
             method: "POST",
+            redirect: "error",
             headers,
             body: JSON.stringify({ model: cfg.model, input: text }),
-            signal: controller.signal,
+            signal: AbortSignal.any([controller.signal, lifetime.signal]),
           });
         } catch (err) {
           // AbortController 触发的是 AbortError；不区分平台文案
           if ((err as { name?: string })?.name === "AbortError") {
             throw new Error(`embedding request timed out after ${timeoutMs}ms`);
           }
-          throw err;
+          throw new Error("embedding network request failed");
         }
 
-        if (!res.ok) {
-          let detail = "";
-          try {
-            detail = (await res.text()).slice(0, 200).trim();
-          } catch {
-            // 读不到 body 就只报状态码
-          }
-          throw new EmbeddingHttpError(res.status, detail);
-        }
-
-        const payload = (await res.json()) as unknown;
+        if (!res.ok) throw new EmbeddingHttpError(res.status, "");
+        const payload: unknown = await res.json().catch(() => { throw new Error("invalid embedding response"); });
+        if (lifetime.signal.aborted) throw new Error("embedding provider disabled");
         const vec = pickVector(payload);
         if (!vec) throw new Error("embedding response has no vector");
         if (vec.length !== dimensions) {
@@ -247,7 +253,7 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingConfig): Embedding
 }
 
 // ---------------------------------------------------------------------------
-// 自动发现（本机优先 → 云兜底）
+// 自动发现（仅回环）
 // ---------------------------------------------------------------------------
 
 /** 自动发现的输入 */
@@ -270,17 +276,19 @@ export interface DiscoveredEmbeddingConfig extends HttpEmbeddingConfig {
   label: string;
 }
 
-/**
- * 是否允许联网探测。
- * 默认在 vitest 下关闭：约 80 个用例文件走 `openService`，不该因为探测本机端口
- * 变慢或变不稳定。`MEMWEAVE_EMBEDDING_DISCOVERY=1` 可显式打开（用例里需要时用）
- * `=0` 则用户主动关闭自动发现，只认显式配置。
- */
+export function isLoopbackEmbeddingUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password &&
+      (url.hostname === "localhost" || url.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
+/** 环境地址、密钥均不授予外发权限。探测只允许回环，默认不启动。 */
 export function embeddingDiscoveryEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  const v = (env.MEMWEAVE_EMBEDDING_DISCOVERY ?? "").trim().toLowerCase();
-  if (v === "0" || v === "off" || v === "false" || v === "no") return false;
-  if (v === "1" || v === "on" || v === "true" || v === "yes") return true;
-  return !env.VITEST;
+  return /^(1|on|true|yes)$/i.test(env.MEMWEAVE_EMBEDDING_DISCOVERY?.trim() ?? "");
 }
 
 function positiveInt(value: string | undefined): number | undefined {
@@ -298,7 +306,7 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await doFetch(url, { ...init, signal: controller.signal });
+    return await doFetch(url, { ...init, redirect: "error", signal: controller.signal });
   } catch {
     return null;
   } finally {
@@ -404,16 +412,7 @@ function localCandidates(env: Record<string, string | undefined>): LocalCandidat
   ];
 }
 
-/**
- * 自动发现可用的 embedding 服务。
- * 顺序（用户选定）：
- * 1. 显式 `MEMWEAVE_EMBEDDING_BASE_URL` + `MEMWEAVE_EMBEDDING_MODEL`；
- * 2. 本机 Ollama (11434) / LM Studio (1234)，要求列表里存在 embedding 模型；
- * 3. 云兜底：`OPENAI_BASE_URL`（默认 api.openai.com）+ `OPENAI_API_KEY`；
- * 4. 都没有 → null，调用方退回关键词召回。
- * 维度来源：`MEMWEAVE_EMBEDDING_DIMENSIONS`，否则真打一次 /embeddings 量出来。
- * 探测永远不发聊天请求、不重试、不抛错；超时即视为「这个服务不在」。
- */
+/** 仅探测回环服务；用户指定了地址时不回退。 */
 export async function discoverEmbeddingConfig(
   opts: EmbeddingDiscoveryOptions = {},
 ): Promise<DiscoveredEmbeddingConfig | null> {
@@ -453,7 +452,8 @@ export async function discoverEmbeddingConfig(
   // 1. 显式 baseUrl：用户已经指明服务，只补模型/维度
   const explicitBase = env.MEMWEAVE_EMBEDDING_BASE_URL?.trim();
   if (explicitBase) {
-    const apiKey = env.MEMWEAVE_EMBEDDING_API_KEY || env.OPENAI_API_KEY || undefined;
+    if (!isLoopbackEmbeddingUrl(explicitBase)) return null;
+    const apiKey = env.MEMWEAVE_EMBEDDING_API_KEY || undefined;
     const model =
       modelOverride ??
       pickEmbeddingModel((await listModelIds(doFetch, explicitBase, apiKey, timeoutMs)) ?? []) ??
@@ -467,6 +467,7 @@ export async function discoverEmbeddingConfig(
 
   // 2. 本机优先
   for (const cand of localCandidates(env)) {
+    if (!isLoopbackEmbeddingUrl(cand.baseUrl)) continue;
     const ids = await listModelIds(doFetch, cand.baseUrl, undefined, timeoutMs);
     if (!ids || ids.length === 0) continue;
     const model = modelOverride ?? pickEmbeddingModel(ids);
@@ -475,16 +476,6 @@ export async function discoverEmbeddingConfig(
     if (dims) return build("local", cand.label, cand.baseUrl, model, dims, undefined);
   }
 
-  // 3. 云兜底
-  const cloudKey = env.OPENAI_API_KEY?.trim() || env.MEMWEAVE_EMBEDDING_API_KEY?.trim();
-  if (cloudKey) {
-    const baseUrl = env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1";
-    const model = modelOverride ?? "text-embedding-3-small";
-    const dims = dimsOverride ?? (await probeDimensions(doFetch, baseUrl, model, cloudKey, probeText, timeoutMs));
-    if (dims) return build("cloud", "openai-compatible", baseUrl, model, dims, cloudKey);
-  }
-
-  // 4. 都没有：调用方退回关键词，不把「探测失败」当异常
   return null;
 }
 

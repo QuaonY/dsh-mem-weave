@@ -6,6 +6,7 @@
 import { t } from "../i18n";
 import { el, ensureLang, ensureStyles, rpc, setRefresher, state } from "./ui";
 import { loadPersona, pagePersona, stashPersonaDraft } from "./persona";
+import { pageUpdateSettings, updateControl, stopUpdatePolling } from "./update";
 import { loadMemory, pageMemory } from "./memory";
 import { loadProfile, pageProfile } from "./profile";
 import {
@@ -40,6 +41,7 @@ export const PAGES: PageDef[] = [
   { key: "govern", labelKey: "nav.govern", render: pageGovern, load: loadGovern },
   { key: "data", labelKey: "nav.data", render: pageData, load: loadData },
   { key: "advanced", labelKey: "nav.advanced", render: pageAdvanced, load: loadAdvanced },
+  { key: "updates", labelKey: "nav.updates", render: pageUpdateSettings, load: async () => {} },
 ];
 
 interface NavItem { key: string; labelKey: string }
@@ -48,7 +50,7 @@ const groups = [
   { labelKey: "nav.persona", pages: ["persona", "profile"] },
   { labelKey: "nav.memory", pages: ["memory", "candidates"] },
   { labelKey: "nav.management", pages: ["govern", "inject"] },
-  { labelKey: "nav.settings", pages: ["data", "advanced"] },
+  { labelKey: "nav.settings", pages: ["data", "advanced", "updates"] },
 ];
 const subLabels: Record<string, string> = { persona: "nav.aiPersona", memory: "nav.manageMemory", data: "nav.restore", advanced: "nav.preferences" };
 
@@ -80,10 +82,12 @@ function tabs(items: NavItem[], selected: string, label: string, primary = false
 let rootEl: HTMLElement | null = null;
 
 export function setRoot(root: HTMLElement | null): void {
+  stopUpdatePolling();
   rootEl = root;
 }
 
-export function navigate(tab: string): Promise<void> {
+export function navigate(tab: string, sessionId?: string): Promise<void> {
+  if (tab === "inject" && sessionId !== undefined) state.data.traceSession = sessionId;
   state.tab = tab;
   return refresh();
 }
@@ -123,7 +127,10 @@ export function render(): void {
   const page = PAGES.find((p) => p.key === state.tab) ?? PAGES[0];
   const group = groups.find(g => g.pages.includes(page.key));
   const primary = groups.map(g => ({ key: g.pages[0], labelKey: g.labelKey }));
-  rootEl.appendChild(tabs(primary, group?.pages[0] ?? page.key, t("settings.navigation", state.lang), true));
+  const update = updateControl();
+  rootEl.append(el("div", { class: "mw-navigation-head" }, [
+    tabs(primary, group?.pages[0] ?? page.key, t("settings.navigation", state.lang), true), update.status, update.button,
+  ]), update.panel);
   if (group && group.pages.length > 1) {
     const items = group.pages.map(key => ({ key, labelKey: subLabels[key] ?? PAGES.find(p => p.key === key)!.labelKey }));
     rootEl.appendChild(tabs(items, page.key, t(group.labelKey, state.lang)));

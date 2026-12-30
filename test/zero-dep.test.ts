@@ -30,13 +30,18 @@ describe("zero-dep：运行时零依赖", () => {
   it("package.json：无 dependencies、无 install 钩子、devDeps 白名单", () => {
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
       dependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+      engines?: { dsh?: string };
       devDependencies?: Record<string, string>;
       scripts?: Record<string, string>;
     };
+    const protocol = "@deepseek-ai/dsh-typert-protocol";
+    expect(pkg.engines?.dsh).toBeTruthy();
+    expect(pkg.peerDependencies?.[protocol]).toBe(pkg.engines?.dsh);
+    expect(pkg.devDependencies?.[protocol]).toMatch(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
     expect(pkg.dependencies ?? {}).toEqual({});
-    // 添加 happy-dom 用于浏览器/DOM 测试
-    // 添加 @vitest/coverage-v8 用于覆盖率门禁（仅开发/CI，不进产物，`files` 只含 lib）
     const allowed = new Set([
+      protocol,
       "typescript",
       "esbuild",
       "vitest",

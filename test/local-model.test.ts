@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   installLocalModel,
   listLocalModels,
@@ -16,6 +16,7 @@ import {
   removeLocalModel,
   startLocalModelInstall,
   transformersAvailable,
+  LOCAL_MODELS, LOCAL_MODEL_REVISION, createLocalModelEmbeddingProvider,
   LOCAL_MODEL_DIMENSIONS,
   LOCAL_MODEL_FILES,
 } from "../src/store/local-model";
@@ -25,6 +26,18 @@ import { ensureSchema } from "../src/store/migrate";
 import { WeaveService, defaultConfig } from "../src/host/service";
 import { ensureVectorTables, resetBackendDetection, setEmbeddingProvider } from "../src/store/vector";
 import { setOptionalDepResolver } from "../src/store/vector-loader";
+
+// 用独立测试模型清单和模拟推理组件测试安装事务，生产 BGE 摘要不放宽。
+vi.mock("../src/store/vendor-path", () => ({ bundledVendorDir: () => null }));
+const pipeline = vi.hoisted(() => vi.fn(async () => async () => ({ data: new Float32Array(512).fill(1) })));
+vi.mock("@huggingface/transformers", () => ({ pipeline, env: {} }));
+import { createHash } from "node:crypto";
+const originalHashes = LOCAL_MODELS[0].hashes;
+beforeEach(() => {
+  LOCAL_MODELS[0].hashes = Object.fromEntries(LOCAL_MODEL_FILES.map(file => [file, createHash("sha256").update(
+    file.endsWith("onnx") ? new Uint8Array(2048).fill(7) : JSON.stringify({ ok: true })).digest("hex")]));
+});
+afterEach(() => { LOCAL_MODELS[0].hashes = originalHashes; });
 
 interface Call {
   url: string;
@@ -69,7 +82,7 @@ describe("本地模型安装器", () => {
     expect(progress).toEqual([...LOCAL_MODEL_FILES]);
     // HEAD 探体积 + GET 下载；这里只要求每个文件都被请求过
     expect(calls.length).toBeGreaterThanOrEqual(LOCAL_MODEL_FILES.length);
-    expect(calls.every((c) => c.url.includes("/resolve/main/"))).toBe(true);
+    expect(calls.every((c) => c.url.includes("/resolve/" + LOCAL_MODEL_REVISION + "/"))).toBe(true);
     const st = localModelStatus(dir);
     expect(st).toMatchObject({ installed: true, files: LOCAL_MODEL_FILES.length, totalFiles: LOCAL_MODEL_FILES.length });
     expect(st.bytes).toBeGreaterThan(2048);
@@ -80,9 +93,9 @@ describe("本地模型安装器", () => {
     const calls = installFetch();
     const r = await installLocalModel({ dataDir: dir, endpoint: "https://hf-mirror.example" });
     expect(r.ok).toBe(true);
-    expect(calls[0].url.startsWith("https://hf-mirror.example/Xenova/bge-small-zh-v1.5/resolve/main/")).toBe(true);
+    expect(calls[0].url.startsWith("https://hf-mirror.example/Xenova/bge-small-zh-v1.5/resolve/" + LOCAL_MODEL_REVISION + "/")).toBe(true);
     expect(modelFileUrl("config.json", { endpoint: "https://mirror.test/" })).toBe(
-      "https://mirror.test/Xenova/bge-small-zh-v1.5/resolve/main/config.json",
+      "https://mirror.test/Xenova/bge-small-zh-v1.5/resolve/" + LOCAL_MODEL_REVISION + "/config.json",
     );
   });
 
@@ -180,34 +193,42 @@ describe("本地模型安装器", () => {
     expect(localModelStatus(dir).ramGb).toBe(4);
   });
 
-  it("直连卡住时按连接超时换下一个源（不把用户晾在 0%）", async () => {
-    const calls: string[] = [];
-    globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input);
-      calls.push(url);
-      if (url.startsWith("https://blocked.example/")) {
-        // 模拟「连上了但一直不回响应头」：只有 abort 才结束
-        return new Promise((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-        });
-      }
-      if (url.endsWith(".onnx")) {
-        return Promise.resolve(
-          new Response(new Uint8Array(2048).fill(7), {
-            status: 200,
-            headers: { "content-type": "application/octet-stream" },
-          }),
-        );
-      }
-      return Promise.resolve(new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
-    }) as unknown as typeof fetch;
+  it("指定源失败不得自动访问其他源", async () => {
+    const calls = installFetch({failOn: "config.json"});
+    const r = await installLocalModel({dataDir: dir, endpoint: "https://blocked.example"});
+    expect(r.ok).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url.startsWith("https://blocked.example/")).toBe(true);
+  });
 
-    const r = await installLocalModel({ dataDir: dir, endpoint: "https://blocked.example", connectTimeoutMs: 25 });
-    expect(r.ok).toBe(true);
-    expect(calls.some((u) => u.startsWith("https://blocked.example/"))).toBe(true);
-    // 超时后落到第二个源（官方站），而不是一直等
-    expect(calls.some((u) => u.startsWith("https://huggingface.co/"))).toBe(true);
+  it("同大小损坏、清单缺项拒绝，离线探针失败保留旧权重", async () => {
+    installFetch();
+    expect((await installLocalModel({ dataDir: dir })).ok).toBe(true);
+    const live = localModelDir(dir);
+    const calls = installFetch();
+    pipeline.mockRejectedValueOnce(new Error("probe failure"));
+    expect((await installLocalModel({dataDir:dir, offlineDir:live})).ok).toBe(false);
     expect(localModelStatus(dir).installed).toBe(true);
+    expect(calls).toHaveLength(0);
+    const config = join(live, "config.json");
+    writeFileSync(config, Buffer.alloc(readFileSync(config).length));
+    expect(localModelStatus(dir).error).toContain("SHA256");
+    writeFileSync(join(live, "manifest.json"), JSON.stringify({files:{}}));
+    expect(localModelStatus(dir).installed).toBe(false);
+  });
+
+  it("预热与请求跨 provider 共享加载，失败可重试", async () => {
+    installFetch();
+    expect((await installLocalModel({dataDir:dir})).ok).toBe(true);
+    pipeline.mockClear().mockRejectedValueOnce(new Error("load failure"));
+    const a = createLocalModelEmbeddingProvider({dataDir:dir});
+    const b = createLocalModelEmbeddingProvider({dataDir:dir});
+    await expect(a.warmup()).rejects.toThrow("load failure");
+    expect(localModelStatus(dir).runtime).toBe("failed");
+    await Promise.all([a.warmup(), b.generate("example")]);
+    expect(pipeline).toHaveBeenCalledTimes(2);
+    expect(localModelStatus(dir).runtime).toBe("ready");
+    a.dispose(); b.dispose();
   });
 
   it("所有源都连不上时给出「连接超时」，不是一句空泛的失败", async () => {

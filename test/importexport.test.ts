@@ -9,7 +9,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { contentHash } from "../src/core/hash";
 import { openWeaveDb, type WeaveEnv } from "../src/store/db";
 import { ensureSchema } from "../src/store/migrate";
-import { getMemory, insertMemory, newId } from "../src/store/dao";
+import { getMemory, getStoredMemory, insertLink, insertMemory, newId } from "../src/store/dao";
+import { binding, bindSummary } from "../src/store/derived";
+import { exportMemories } from "../src/host/backup/import";
 import { captureL0Message } from "../src/store/l0";
 import { getEmbeddingConfig, getVectorConfig, setEmbeddingProvider } from "../src/store/vector";
 import { setSessionPersona } from "../src/persona/storage";
@@ -191,6 +193,50 @@ describe("导入：只认自家格式 + 报告", () => {
     expect(r.code).toBe("E_VALID");
   });
 
+  it.each([true, false])("缺来源摘要不占用同文普通条目的名额（摘要在前=%s）", async first => {
+    const note = entry({ id: "note", level: "topic", content: "同文主题" });
+    const bad = { ...note, id: "bad", derived: { ids: ["missing"], version: "invalid" } };
+    const payload = { spec: "memweave-export/1", memories: first ? [bad, note] : [note, bad] };
+    expect(service.importScan(payload)).toMatchObject({ adds: 1, skips: 1, derivedSkipped: 1, conflicts: 0 });
+    expect(await service.importRun(payload, "human")).toMatchObject({ added: 1, skipped: 1, derivedSkipped: 1, conflicts: 0 });
+    expect(getMemory(env, note.id)?.content).toBe(note.content);
+    expect(getStoredMemory(env, bad.id)).toBeNull();
+    expect(binding(env, "summary", note.id)).toBeUndefined();
+  });
+
+  it.each(["完整", "无效同文摘要", "同文替代", "来源重名", "目标库占用"])("逆序派生链只绑定本批原始来源：%s", async mode => {
+    const src = openSide();
+    try {
+      const fact = { ...entry({ id: "base", content: "原始事实" }), status: "archived" as const };
+      const topic = entry({ id: "topic1", level: "topic", content: "来源主题", project: "alpha" });
+      const index = entry({ id: "index1", level: "project", content: "项目索引", project: "alpha" });
+      for (const row of [fact, topic, index]) insertMemory(src.env, row);
+      for (const [output, source] of [[topic, fact], [index, topic]]) {
+        insertLink(src.env, { src: output.id, dst: source.id, kind: "merged", weight: 1, createdAt: Date.now() });
+        bindSummary(src.env, output.id, [source]);
+      }
+      const memories = exportMemories(src.env, [index, topic, fact]);
+      if (mode === "无效同文摘要") memories.unshift({ ...memories[1], id: "wrong-version" });
+      if (mode === "同文替代") memories.unshift({ ...fact, id: "other" });
+      if (mode === "来源重名") memories.push({ ...fact });
+      if (mode === "目标库占用") insertMemory(env, entry({ id: fact.id, content: "本地事实" }));
+      const payload = { spec: "memweave-export/1", memories };
+      const added = mode === "完整" || mode === "无效同文摘要" ? 3 : 1;
+      const skipped = memories.length - added;
+      const derivedSkipped = added === 3 ? skipped : 2;
+      expect(service.importScan(payload)).toMatchObject({ adds: added, skips: skipped, derivedSkipped });
+      expect(await service.importRun(payload, "human")).toMatchObject({ added, skipped, derivedSkipped });
+      expect(getStoredMemory(env, "wrong-version")).toBeNull();
+      if (added === 3) {
+        expect(getMemory(env, index.id)?.content).toBe(index.content);
+        expect(binding(env, "summary", topic.id)?.refs.map(r => r.id)).toEqual([fact.id]);
+      } else {
+        for (const id of [topic.id, index.id]) expect(getStoredMemory(env, id)).toBeNull();
+        expect(env.db.prepare("SELECT dst FROM links WHERE kind='merged'").all()).toEqual([]);
+      }
+    } finally { closeSide(src); }
+  });
+
   it("预检报告 新增/跳过/冲突，并识别 payload 内部重复", () => {
     insertMemory(env, entry({ id: "e1", content: "已存在的事实", semanticKey: "k1" }));
     const payload = {
@@ -297,6 +343,114 @@ describe("导入执行：强制备份 + 可回滚", () => {
     expect(again.removed).toBe(0);
   });
 
+  it("排队期间新出现的重复、冲突、占用 ID 和人格以事务开始时为准", async () => {
+    const payload = {
+      spec: "memweave-export/1",
+      memories: [entry({ content: "重复事实" }), entry({ content: "外来值", semanticKey: "queued" }), entry({ id: "taken", content: "独立事实" })],
+      presets: [{ id: "queued", payload: { userName: "外来卡" } }],
+      persona: { userName: "导入人格" },
+    };
+    expect(service.importScan(payload)).toMatchObject({ adds: 3 });
+    const prior = env.withWrite(() => {
+      insertMemory(env, entry({ id: "taken", content: "重复事实" }));
+      insertMemory(env, entry({ content: "本地值", semanticKey: "queued" }));
+      service.savePreset("queued", { ...service.persona().config, userName: "本地卡" });
+    });
+    const change = service.updatePersona({ userName: "排队人格" }, "human");
+    const [, , result] = await Promise.all([prior, change, service.importRun(payload, "human")]);
+    expect(result).toMatchObject({ ok: true, added: 1, skipped: 1, conflicts: 1, presets: 0 });
+    expect(service.getMemory("taken")?.content).toBe("重复事实");
+    expect(service.persona().config.userName).toBe("导入人格");
+    const undo = () => service.rollbackImport(String(result.rollbackId));
+    const [first, second] = await Promise.all([undo(), undo()]);
+    expect(first).toMatchObject({ removed: 1, personaRestored: true });
+    expect(second).toMatchObject({ alreadyRolledBack: true });
+    expect(service.getPreset("queued")?.payload.userName).toBe("本地卡");
+    expect(service.persona().config.userName).toBe("排队人格");
+  });
+
+  it("同 ID 不同内容保留本地或首张，预检和写入给出相同预设统计", async () => {
+    service.savePreset("local", { ...service.persona().config, userName: "本地" });
+    const payload = { spec: "memweave-export/1", presets: [
+      { id: "local", payload: { userName: "外来" } },
+      { id: "first", payload: { userName: "甲" } },
+      { id: "first", payload: { userName: "乙" } },
+      { id: "first", payload: { userName: "甲" } },
+    ] };
+    const stats = { presets: 1, presetSkipped: 3, presetConflicts: 2 };
+    expect(service.importScan(payload)).toMatchObject(stats);
+    expect(await service.importRun(payload, "human")).toMatchObject(stats);
+    expect(service.getPreset("local")?.payload.userName).toBe("本地");
+    expect(service.getPreset("first")?.payload.userName).toBe("甲");
+  });
+
+  it("人格预检与实际写入一致，精确回滚并保留可校验的前置备份", async () => {
+    const spec = "memweave-export/1";
+    const before = service.persona();
+    const payload = { spec, persona: { userName: "导入", importOnly: { extra: true } } };
+    expect(service.importScan({ spec, persona: {} })).toMatchObject({ personaWillChange: false });
+    expect(service.importScan(payload)).toMatchObject({ personaWillChange: true });
+    expect(service.persona()).toEqual(before);
+    const result = await service.importRun(payload, "human");
+    expect(service.persona().config).toMatchObject(payload.persona);
+    const backup = service.listBackupsEnhanced().find(b => b.id === result.backupId)!;
+    expect(backup.filepath).toBe(result.backup);
+    expect(await service.rollbackImport(String(result.rollbackId))).toMatchObject({ outcome: "complete", personaRestored: true });
+    expect(service.persona().config).toStrictEqual(before.config);
+    expect(service.verifyBackup(backup.id)).toMatchObject({ valid: true, checksumSource: "sidecar" });
+  });
+
+  it("回退保留同 hash 的编辑、仅元数据修改、改名卡片及后续人格", async () => {
+    const result = await service.importRun({
+      spec: "memweave-export/1",
+      memories: [entry({ id: "case", content: "Text" }), entry({ id: "meta", content: "元数据" })],
+      presets: [{ id: "edited", label: "旧名", payload: {} }, { id: "clean", payload: {} }],
+      persona: { userName: "导入人格" },
+    }, "human");
+    const edits = env.withWrite(() => {
+      env.db.exec("UPDATE fact SET content = 'TEXT' WHERE id = 'case'; UPDATE fact SET importance = 4 WHERE id = 'meta'; UPDATE persona_presets SET label = '新名' WHERE id = 'edited'");
+    });
+    const change = service.updatePersona({ userName: "后续人格" }, "human");
+    const [, , rb] = await Promise.all([edits, change, service.rollbackImport(String(result.rollbackId))]);
+    expect(rb).toMatchObject({ ok: true, removed: 0, removedPresets: 1, skipped: 4, personaRestored: false, personaSkipped: true, outcome: "partial" });
+    expect(service.listImportRollbacks()[0].outcome).toBe("partial");
+    expect(service.getMemory("case")?.content).toBe("TEXT");
+    expect(service.getMemory("meta")?.importance).toBe(4);
+    expect(service.getPreset("edited")).not.toBeNull();
+    expect(service.getPreset("clean")).toBeNull();
+    expect(service.persona().config.userName).toBe("后续人格");
+  });
+
+  it("召回增加访问计数后仍可回退未编辑的导入条目", async () => {
+    const result = await service.importRun({ spec: "memweave-export/1", memories: [entry({ id: "read-only", content: "orbitcounter 统计" })] }, "human");
+    service.renderTurn({ sessionId: "read-only-session", first: true, query: "orbitcounter", baseline: new Map() });
+    expect(service.getMemory("read-only")?.accessCount).toBeGreaterThan(0);
+    expect(await service.rollbackImport(String(result.rollbackId))).toMatchObject({ removed: 1, skipped: 0 });
+  });
+
+  it("旧句柄缺少落库快照时不能仅凭 ID 或归一化 hash 撤销", async () => {
+    const memory = entry({ id: "legacy", content: "Later" });
+    insertMemory(env, memory);
+    service.savePreset("legacy", service.persona().config);
+    const before = service.persona();
+    const undo = { addedItems: [{ id: memory.id, hash: contentHash("later") }], newPresetIds: ["legacy"], personaBefore: { userName: "旧值" } };
+    env.db.prepare("INSERT INTO import_undo (id, created_at, actor, payload) VALUES ('legacy', ?, 'human', ?)").run(Date.now(), JSON.stringify(undo));
+    expect(await service.rollbackImport("legacy")).toMatchObject({ removed: 0, skipped: 3, personaRestored: false });
+    expect(service.getMemory(memory.id)?.content).toBe("Later");
+    expect(service.getPreset("legacy")).not.toBeNull();
+    expect(service.persona().version).toBe(before.version);
+  });
+
+  it("备份失败不写入数据或句柄", async () => {
+    env.backup = () => { throw new Error("no backup"); };
+    const result = await service.importRun({ spec: "memweave-export/1", memories: [entry({ id: "blocked", content: "不能落库" })] }, "human");
+    expect(result).toMatchObject({ ok: false, code: "E_DB" });
+    await env.withExclusive(() => {
+      expect(service.getMemory("blocked")).toBeNull();
+      expect(service.listImportRollbacks()).toHaveLength(0);
+    });
+  });
+
   it("transaction failure leaves no partial import or rollback handle", async () => {
     env.db.exec("CREATE TRIGGER fail_import BEFORE INSERT ON fact WHEN NEW.content = 'force import failure' BEGIN SELECT RAISE(ABORT, 'forced import failure'); END");
     const payload = {
@@ -311,6 +465,8 @@ describe("导入执行：强制备份 + 可回滚", () => {
     expect(getMemory(env, "partial-ok")).toBeNull();
     expect(getMemory(env, "partial-fail")).toBeNull();
     expect(service.listImportRollbacks()).toHaveLength(0);
+    const [safety] = service.listBackupsEnhanced();
+    expect(service.verifyBackup(safety.id).valid).toBe(true);
   });
   it("rollback skips imported entries edited after import", async () => {
     const payload = { spec: "memweave-export/1", memories: [entry({ id: "edited-after-import", content: "original imported text" })] };

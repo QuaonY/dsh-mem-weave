@@ -99,7 +99,7 @@ describe("embedding 自动发现", () => {
   it("本机 Ollama 优先：挑 embedding 模型并用返回向量量出维度", async () => {
     const log: string[] = [];
     const found = await discoverEmbeddingConfig({
-      env: {},
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1" },
       fetchImpl: localFetch({ models: { [OLLAMA]: ["llama3.2", "nomic-embed-text:latest"] }, dimensions: 8, log }),
       timeoutMs: 200,
     });
@@ -117,7 +117,7 @@ describe("embedding 自动发现", () => {
 
   it("Ollama 不在时退到 LM Studio", async () => {
     const found = await discoverEmbeddingConfig({
-      env: { OPENAI_API_KEY: "sk-should-not-be-used" },
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1", OPENAI_API_KEY: "sk-should-not-be-used" },
       fetchImpl: localFetch({ models: { [LMSTUDIO]: ["text-embedding-nomic-embed-text-v1.5"] }, dimensions: 768 }),
       timeoutMs: 200,
     });
@@ -127,10 +127,10 @@ describe("embedding 自动发现", () => {
     expect(found?.source).toBe("local");
   });
 
-  it("本机只有聊天模型时不算命中，继续走云兜底（带 Bearer）", async () => {
+  it("没有本机模型时不因环境密钥而访问云端", async () => {
     const calls: Array<{ headers: Record<string, string>; body: string }> = [];
     const found = await discoverEmbeddingConfig({
-      env: { OPENAI_API_KEY: "sk-test" },
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1", OPENAI_API_KEY: "sk-test" },
       fetchImpl: fakeFetch(async (url, init) => {
         if (url === OLLAMA + "/models") return json({ data: [{ id: "llama3.2" }, { id: "qwen2.5" }] });
         if (url === LMSTUDIO + "/models") throw new Error("connect ECONNREFUSED");
@@ -143,17 +143,30 @@ describe("embedding 自动发现", () => {
       timeoutMs: 200,
     });
 
-    expect(found?.source).toBe("cloud");
-    expect(found?.baseUrl).toBe("https://api.openai.com/v1");
-    expect(found?.model).toBe("text-embedding-3-small");
-    expect(found?.dimensions).toBe(1536);
-    expect(calls[0].headers.authorization).toBe("Bearer sk-test");
-    expect(JSON.parse(calls[0].body)).toMatchObject({ model: "text-embedding-3-small" });
+    expect(found).toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("环境地址和本机候选不得指向外部或跟随重定向", async () => {
+    const log: string[] = [];
+    for (const key of ["MEMWEAVE_EMBEDDING_BASE_URL", "MEMWEAVE_EMBEDDING_LOCAL_URLS"]) {
+      for (const value of ["http://192.168.1.2", "http://127.0.0.1.example.org", "http://localhost@external.invalid"]) {
+        expect(await discoverEmbeddingConfig({ env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1", [key]: value }, fetchImpl: localSemanticFetch(log) })).toBeNull();
+      }
+    }
+    expect(log).toEqual([]);
+    const redirects: unknown[] = [];
+    await discoverEmbeddingConfig({ env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1" }, fetchImpl: fakeFetch(async (_, init) => {
+      redirects.push(init.redirect);
+      return json({data:[{id:"bge-test"}]});
+    }) });
+    expect(redirects.length).toBeGreaterThan(0);
+    expect(redirects.every(r => r === "error")).toBe(true);
   });
 
   it("本机与云都没有 → null（调用方退回关键词，不抛错）", async () => {
     const found = await discoverEmbeddingConfig({
-      env: {},
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1" },
       fetchImpl: fakeFetch(async () => {
         throw new Error("connect ECONNREFUSED");
       }),
@@ -178,7 +191,7 @@ describe("embedding 自动发现", () => {
   it("显式维度时不再打 /embeddings，只用 /models 找模型", async () => {
     const log: string[] = [];
     const found = await discoverEmbeddingConfig({
-      env: { MEMWEAVE_EMBEDDING_DIMENSIONS: "16" },
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1", MEMWEAVE_EMBEDDING_DIMENSIONS: "16" },
       fetchImpl: localFetch({ models: { [OLLAMA]: ["bge-m3:latest"] }, log }),
       timeoutMs: 200,
     });
@@ -190,7 +203,7 @@ describe("embedding 自动发现", () => {
   it("显式 baseUrl + model 直接生效，source=explicit 且不探测本机", async () => {
     const log: string[] = [];
     const found = await discoverEmbeddingConfig({
-      env: {
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1",
         MEMWEAVE_EMBEDDING_BASE_URL: "http://127.0.0.1:9000/v1",
         MEMWEAVE_EMBEDDING_MODEL: "my-embed",
       },
@@ -211,7 +224,7 @@ describe("embedding 自动发现", () => {
 
   it("显式 baseUrl 不可用时返回 null，不偷偷换成本机别的服务", async () => {
     const found = await discoverEmbeddingConfig({
-      env: { MEMWEAVE_EMBEDDING_BASE_URL: "http://127.0.0.1:9000/v1", MEMWEAVE_EMBEDDING_MODEL: "my-embed" },
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1", MEMWEAVE_EMBEDDING_BASE_URL: "http://127.0.0.1:9000/v1", MEMWEAVE_EMBEDDING_MODEL: "my-embed" },
       fetchImpl: fakeFetch(async (url) => {
         if (url.includes(":9000")) throw new Error("connect ECONNREFUSED");
         // 本机 Ollama 明明可用，但用户指名了 9000：不应回落到 ollama
@@ -226,7 +239,7 @@ describe("embedding 自动发现", () => {
   it("测试环境默认关闭探测，显式 =1 才打开", () => {
     expect(embeddingDiscoveryEnabled({ VITEST: "true" })).toBe(false);
     expect(embeddingDiscoveryEnabled({ VITEST: "true", MEMWEAVE_EMBEDDING_DISCOVERY: "1" })).toBe(true);
-    expect(embeddingDiscoveryEnabled({})).toBe(true);
+    expect(embeddingDiscoveryEnabled({})).toBe(false);
     expect(embeddingDiscoveryEnabled({ MEMWEAVE_EMBEDDING_DISCOVERY: "off" })).toBe(false);
   });
 
@@ -296,7 +309,7 @@ describe("自动发现接到宿主（内置后端 + 本机 Ollama）", () => {
     insertMemory(env, createEntry("部署脚本放在 scripts/ 下"));
 
     const found = await svc.scheduleEmbeddingDiscovery({
-      env: {},
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1" },
       fetchImpl: localSemanticFetch(),
       timeoutMs: 200,
     });
@@ -323,7 +336,7 @@ describe("自动发现接到宿主（内置后端 + 本机 Ollama）", () => {
       fetchImpl: localSemanticFetch(),
       apiKey: "sk-test",
     });
-    expect(svc.scheduleEmbeddingDiscovery({ env: {}, fetchImpl: localSemanticFetch() })).toBeNull();
+    expect(svc.scheduleEmbeddingDiscovery({ env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1" }, fetchImpl: localSemanticFetch() })).toBeNull();
   });
 
   it("测试环境默认不触发探测（schedule 返回 null，不发请求）", async () => {
@@ -345,7 +358,7 @@ describe("自动发现接到宿主（内置后端 + 本机 Ollama）", () => {
     insertMemory(env, createEntry("部署脚本放在 scripts/ 下"));
 
     const found = await svc.scheduleEmbeddingDiscovery({
-      env: {},
+      env: { MEMWEAVE_EMBEDDING_DISCOVERY: "1" },
       fetchImpl: fakeFetch(async () => {
         throw new Error("connect ECONNREFUSED");
       }),

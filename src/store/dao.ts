@@ -3,6 +3,7 @@
  * 时间一律 UTC 毫秒整数。
  */
 
+import { binding, currentSources, saveBinding, visibleSummary } from './derived';
 import { randomUUID } from "node:crypto";
 import type { SQLInputValue } from "node:sqlite";
 import { contentHash } from "../core/hash";
@@ -69,7 +70,7 @@ export interface CandidateRow {
   patch?: Partial<MemoryEntry>;
 }
 
-export interface ConflictContender {
+export interface ConflictContender extends Partial<Pick<MemoryEntry, "updatedAt" | "project" | "section" | "validTo">> {
   id: string;
   level: Level;
   content: string;
@@ -489,13 +490,14 @@ export function updatePersona(
   patch: Partial<PersonaConfig>,
   actor: string,
   expectedVersion?: number,
+  mode: "merge" | "replace" = "merge",
 ): { ok: boolean; version?: number; code?: ErrCode; current?: number } {
   const cur = getPersona(env);
   if (expectedVersion !== undefined && expectedVersion !== cur.version) {
     return { ok: false, code: "E_CAS", current: cur.version };
   }
-  // 未知键透传：浅合并，原有不认识的键原样保留
-  const merged: PersonaConfig = { ...cur.config, ...patch } as PersonaConfig;
+  // 普通更新透传未知键；回滚使用完整快照，移除导入新增的键。
+  const merged = (mode === "replace" ? patch : { ...cur.config, ...patch }) as PersonaConfig;
   const version = cur.version + 1;
   const ts = Date.now();
   const cfgText = JSON.stringify(merged);
@@ -559,12 +561,12 @@ export function listPersonaHistory(env: WeaveEnv, limit = 50): PersonaHistoryRow
 
 // ---------- 七层记忆 ----------
 
-export function insertMemory(env: WeaveEnv, e: MemoryEntry): void {
+export function insertMemory(env: WeaveEnv, e: MemoryEntry, sessionId: string | null = null): void {
   env.db
     .prepare(
-      "INSERT INTO " + tableOf(e.level) + " (" + ENTRY_COLS + ") VALUES (" + ENTRY_PLACEHOLDERS + ")",
+      "INSERT INTO " + tableOf(e.level) + " (" + ENTRY_COLS + ", session_id) VALUES (" + ENTRY_PLACEHOLDERS + ", ?)",
     )
-    .run(...entryParams(e));
+    .run(...entryParams(e), sessionId);
   
   // 同步到 FTS
   syncMemoryToFTS(env, e);
@@ -574,6 +576,12 @@ export function insertMemory(env: WeaveEnv, e: MemoryEntry): void {
 }
 
 export function getMemory(env: WeaveEnv, id: string): MemoryEntry | null {
+  const e = getStoredMemory(env, id);
+  return e && visibleSummary(env, e) ? e : null;
+}
+
+/** Unfiltered storage access only for mutation, undo and dependency checks. */
+export function getStoredMemory(env: WeaveEnv, id: string): MemoryEntry | null {
   for (const level of LEVELS) {
     const r = env.db
       .prepare("SELECT " + ENTRY_COLS + " FROM " + tableOf(level) + " WHERE id = ?")
@@ -595,6 +603,7 @@ export function listMemory(
     /** 只取有日历锚点的条目（召回前置候选补全用） */
     anchored?: boolean;
     coreOnly?: boolean;
+    sensitiveOnly?: boolean;
     pendingPromise?: boolean;
   },
 ): MemoryEntry[] {
@@ -608,9 +617,11 @@ export function listMemory(
     const params: any[] = [];
     
     if (f.status) {
-      where.push("status = ?");
+      // 小批 ID 查找避免 SQLite 选择低区分度的 status 索引扫描整层。
+      where.push(f.ids ? "+status = ?" : "status = ?");
       params.push(f.status);
     }
+    if (f.sensitiveOnly) where.push("is_sensitive = 1");
     if (f.coreOnly) where.push("tier = 'core'");
     if (f.pendingPromise) where.push("promise_state = 'pending' AND due_at > 0");
     if (f.anchored) {
@@ -632,11 +643,12 @@ export function listMemory(
     }
     
     const whereClause = where.length > 0 ? " WHERE " + where.join(" AND ") : "";
-    const sql = "SELECT " + ENTRY_COLS + " FROM " + tableOf(level) + whereClause + " ORDER BY updated_at DESC, id ASC";
+    const sql = "SELECT " + ENTRY_COLS + " FROM " + tableOf(level) + whereClause + (f.ids ? "" : " ORDER BY updated_at DESC, id ASC");
     
     const rows = env.db.prepare(sql).all(...params) as Row[];
     for (const r of rows) {
-      out.push(rowToEntry(level, r));
+      const e = rowToEntry(level, r);
+      if (visibleSummary(env, e)) out.push(e);
     }
   }
   
@@ -663,7 +675,7 @@ export function reviseMemory(
   actor: string,
   expectedUpdatedAt?: number,
 ): { ok: boolean; code?: ErrCode } {
-  const cur = getMemory(env, id);
+  const cur = getStoredMemory(env, id);
   if (!cur) return { ok: false, code: "E_VALID" };
   if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== cur.updatedAt) {
     return { ok: false, code: "E_CAS" };
@@ -672,7 +684,7 @@ export function reviseMemory(
   if (patch.content !== undefined && patch.content !== cur.content) {
     next.hash = contentHash(next.content);
   }
-  next.updatedAt = Date.now();
+  next.updatedAt = Math.max(Date.now(), cur.updatedAt + 1);
   env.db
     .prepare(
       "UPDATE " + tableOf(cur.level) +
@@ -699,6 +711,9 @@ export function reviseMemory(
       next.updatedAt,
       id,
     );
+  if (patch.status !== undefined && Object.keys(patch).every(k => k === "status")) {
+    advanceConflictVersion(env, cur, next.updatedAt);
+  }
   addAudit(env, {
     actor,
     action: "memory.revise",
@@ -718,13 +733,34 @@ export function reviseMemory(
   return { ok: true };
 }
 
+export function matchesContender(t: ConflictContender, entry: MemoryEntry, key: string): boolean {
+  return t.id === entry.id && t.level === entry.level && t.content === entry.content && key === entry.semanticKey &&
+    (t.updatedAt === undefined || (t.updatedAt === entry.updatedAt && t.project === entry.project &&
+      t.section === entry.section && t.validTo === entry.validTo));
+}
+
+// 只沿纯状态变更推进仍匹配前像的 open 快照，不给旧快照补造版本。
+function advanceConflictVersion(env: WeaveEnv, before: MemoryEntry, version: number): void {
+  if (!before.semanticKey) return;
+  const rows = env.db.prepare("SELECT id, contenders FROM conflicts WHERE status='open' AND semantic_key=?").all(before.semanticKey);
+  for (const row of rows) {
+    const contenders = jarr(row.contenders) as ConflictContender[];
+    const t = contenders.find(item => item.id === before.id);
+    if (!t || t.updatedAt === undefined || !matchesContender(t, before, before.semanticKey)) continue;
+    t.updatedAt = version;
+    env.db.prepare("UPDATE conflicts SET contenders=? WHERE id=? AND status='open' AND contenders=?")
+      .run(JSON.stringify(contenders), row.id, row.contenders);
+  }
+}
+
 function setStatus(env: WeaveEnv, id: string, status: EntryStatus, action: string, actor: string): void {
-  const cur = getMemory(env, id);
+  const cur = getStoredMemory(env, id);
   if (!cur) return;
-  const now = Date.now();
+  const now = Math.max(Date.now(), cur.updatedAt + 1);
   env.db
     .prepare("UPDATE " + tableOf(cur.level) + " SET status = ?, updated_at = ? WHERE id = ?")
     .run(status, now, id);
+  advanceConflictVersion(env, cur, now);
   addAudit(env, { actor, action, target: id, before: cur.status, after: status });
   
   // 同步到 FTS（status 变化影响索引）
@@ -742,7 +778,7 @@ export function restoreMemory(env: WeaveEnv, id: string, actor: string): void {
 
 /** 唯一真删除，写审计 */
 export function forgetMemory(env: WeaveEnv, id: string, actor: string): void {
-  const cur = getMemory(env, id);
+  const cur = getStoredMemory(env, id);
   if (!cur) return;
   env.db.prepare("DELETE FROM " + tableOf(cur.level) + " WHERE id = ?").run(id);
   addAudit(env, {
@@ -804,7 +840,7 @@ export function listRecentByLevel(env: WeaveEnv, level: Level, limit: number): M
       "SELECT " + ENTRY_COLS + " FROM " + tableOf(level) + " ORDER BY updated_at DESC, id ASC LIMIT ?",
     )
     .all(limit) as Row[];
-  return rows.map((r) => rowToEntry(level, r));
+  return rows.map((r) => rowToEntry(level, r)).filter(e => visibleSummary(env, e));
 }
 
 export function findConflictingSemanticKey(env: WeaveEnv, semanticKey: string, scope?: MemoryScope): MemoryEntry[] {
@@ -870,7 +906,12 @@ export function listCandidates(env: WeaveEnv, verdict?: Verdict): CandidateRow[]
           .all(verdict)
       : env.db.prepare("SELECT * FROM candidates ORDER BY created_at DESC, id ASC").all()
   ) as Row[];
-  const candidates = rows.map(rowToCandidate);
+  const candidates = rows.map(rowToCandidate).filter(c => {
+    if (c.reason !== 'session-distill' || !c.semanticKey?.startsWith('session-distill:')) return true;
+    const groupId = c.semanticKey.slice('session-distill:'.length);
+    const b = binding(env, 'queue', groupId);
+    return !!b && getDistillGroup(env, groupId)?.status === 'open' && currentSources(env, b.refs);
+  });
   return verdict === "pending" ? candidates.filter(c => !revisionReminderExpired(env, c)) : candidates;
 }
 
@@ -1026,11 +1067,13 @@ export function resolveConflict(
     if (winnerId !== null && t.id === winnerId) continue;
     const entry = getMemory(env, t.id);
     if (!entry || entry.status === "archived") continue;
+    const version = Math.max(Date.now(), entry.updatedAt + 1);
     env.db
       .prepare(
         "UPDATE " + tableOf(entry.level) + " SET status = 'archived', updated_at = ? WHERE id = ?",
       )
-      .run(Date.now(), t.id);
+      .run(version, t.id);
+    advanceConflictVersion(env, entry, version);
     // 归档条目要从 FTS 撤下，否则前置候选会把它带进来（后面虽会过滤，但白做功）
     syncMemoryToFTS(env, { ...entry, status: "archived" });
     archived.push({ id: t.id, before: entry.status });
@@ -1391,12 +1434,54 @@ export function listUndo(env: WeaveEnv, sinceTs: number): UndoRow[] {
   return rows.map(rowToUndo);
 }
 
+// 仅在同一连接的撤销事务中关联本次新增的版本，不靠正文或毫秒时间猜测。
+const undoStart = new WeakMap<WeaveEnv["db"], { id: string; serial: number }>();
+
 export function getUndo(env: WeaveEnv, id: string): UndoRow | null {
   const r = env.db.prepare("SELECT * FROM undo_log WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+  if (r && env.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='fact_versions'").get()) {
+    const serial = env.db.prepare("SELECT max(serial) n FROM fact_versions").get()?.n;
+    undoStart.set(env.db, { id, serial: Number(serial ?? 0) });
+  }
   return r ? rowToUndo(r) : null;
 }
 
-export function markUndoDone(env: WeaveEnv, id: string, now: number): void {
+export function markUndoDone(env: WeaveEnv, id: string, now: number, correctionOperation?: string): void {
+  // The generic dream.status inverse has already restored the previous index text.
+  const index = env.db.prepare("SELECT target,payload FROM undo_log WHERE id=? AND action='dream.status' AND undone=0").get(id);
+  if (index) {
+    const previous = JSON.parse(String(index.payload)).previousIndex;
+    if (previous) {
+      const target = String(index.target);
+      env.db.prepare("DELETE FROM links WHERE src=? AND kind='merged'").run(target);
+      const insert = env.db.prepare("INSERT INTO links(src,dst,kind,weight,created_at) VALUES(?,?,'merged',?,?)");
+      for (const link of previous.links) insert.run(target, link.dst, link.weight, link.created_at);
+      saveBinding(env, 'summary', target, previous.binding);
+    }
+  }
+  const start = undoStart.get(env.db);
+  undoStart.delete(env.db);
+  if (start?.id === id) {
+    env.db.prepare(`UPDATE fact_versions AS v SET kind='compensation',undo_id=?
+      WHERE serial>? AND closed_at IS NULL`).run(id, start.serial);
+    // 只沿同一业务区间的更正/补偿链查找本次操作；普通编辑和恢复基线均截断追溯。
+    if (correctionOperation) {
+      const interval = env.db.prepare(`WITH RECURSIVE chain(level,fact_id,version,effective_from) AS (
+        SELECT level,fact_id,version,effective_from FROM fact_versions WHERE operation=? AND kind='correction'
+        UNION ALL
+        SELECT v.level,v.fact_id,v.version,v.effective_from FROM fact_versions v JOIN chain c
+          ON v.level=c.level AND v.fact_id=c.fact_id AND v.version=c.version+1 AND v.previous=c.version
+          WHERE v.kind IN ('correction','compensation') AND v.effective_from=c.effective_from
+      ) SELECT v.serial, p.version, p.level, p.fact_id, p.effective_from FROM fact_versions v JOIN chain p
+        ON p.level=v.level AND p.fact_id=v.fact_id AND p.version=v.previous
+        WHERE v.serial>? AND v.undo_id=? AND v.closed_at IS NULL`).get(correctionOperation, start.serial, id);
+      if (interval) {
+        env.db.prepare('UPDATE fact_versions SET effective_from=? WHERE serial=?').run(interval.effective_from, interval.serial);
+        env.db.prepare('UPDATE fact_versions SET effective_to=effective_from WHERE level=? AND fact_id=? AND version=?')
+          .run(interval.level, interval.fact_id, interval.version);
+      }
+    }
+  }
   env.db.prepare("UPDATE undo_log SET undone = 1, undone_ts = ? WHERE id = ?").run(now, id);
 }
 

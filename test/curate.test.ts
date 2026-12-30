@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openService } from "../src/host/index";
 import type { WeaveService } from "../src/host/service";
 import type { WeaveEnv } from "../src/store/db";
-import { getLinks, getMemory, insertLink, insertMemory, listDistillGroups } from "../src/store/dao";
+import { getLinks, getStoredMemory, getMemory, insertLink, insertMemory, listDistillGroups } from "../src/store/dao";
 import { entry } from "./link-health.test";
 
 const DAY = 86400000;
@@ -48,6 +48,16 @@ function seedGroup(): string[] {
 }
 
 describe("S1 检索词", () => {
+  it("缺词清单保留总数，0 不列出，旧配置最多列 20 条", () => {
+    for (let i = 0; i < 23; i++) insertMemory(env, entry({ id: `term${i}`, level: "fact", content: `缺词记忆${i}` }));
+    for (const [limit, expected] of [[0, 0], [1, 1], [20, 20], [100, 20]]) {
+      service.config.searchTerms.backfillPerDream = limit;
+      const backlog = service.backlog();
+      expect(backlog.terms).toHaveLength(expected);
+      expect(backlog.counts.terms).toBe(23);
+    }
+  });
+
   it("写入带 searchTerms → 召回走 terms 路；正文已有的词被丢掉", async () => {
     const out = await service.remember({ level: "user", content: "不吃香菜，点外卖要备注" }, "human", {
       sessionId: "s",
@@ -110,6 +120,23 @@ describe("待整理提示", () => {
 });
 
 describe("S2 会话内归纳", () => {
+  it("组建后同毫秒变更拒绝旧摘要，原文仍在，重新找组后可撤销", async () => {
+    const ids = seedGroup();
+    service.consolidate("human");
+    const groupId = service.backlog().groups[0].groupId;
+    env.db.exec("UPDATE fact SET content='忆织打包流程：新版脚本' WHERE id='g1'");
+    const summary = getMemory(env, ids[1])!.content;
+    expect(service.backlog().groups).toEqual([]);
+    expect((await service.submitDistill({ groupId, summary }, "human")).ok).toBe(false);
+    service.consolidate("human");
+    const next = service.backlog().groups[0].groupId;
+    expect(next).not.toBe(groupId);
+    const result = await service.submitDistill({ groupId: next, summary }, "human");
+    expect(result.ok).toBe(true);
+    env.db.exec("UPDATE topic SET access_count=access_count+1");
+    expect((await service.undo(result.undoId!, "human")).ok).toBe(true);
+    expect(getMemory(env, 'g1')).toMatchObject({ status: 'active', content: '忆织打包流程：新版脚本' });
+  });
   it("dream 找组 → weave_backlog 列出 → 提交归纳：成员归档、merged 边、可撤销", async () => {
     const ids = seedGroup();
     service.consolidate("human");
@@ -117,10 +144,13 @@ describe("S2 会话内归纳", () => {
     expect(bl.groups.length).toBe(1);
     expect(bl.groups[0].members.map((m) => m.id).sort()).toEqual(ids);
 
-    const r = await service.submitDistill(
+    const work = service.submitDistill(
       { groupId: bl.groups[0].groupId, summary: "忆织打包流程：先运行构建脚本生成 lib 目录，再执行 npm pack 生成 tgz，解压后覆盖桌面端 node_modules" },
       "human",
     );
+    expect(service.activity.snapshot().running).toBe(true);
+    const r = await work;
+    expect(service.activity.snapshot()).toMatchObject({ running: false, failed: false, recent: true });
     expect(r.ok).toBe(true);
     expect(r.coverage).toBeGreaterThanOrEqual(0.8);
     const sid = r.id!;
@@ -197,7 +227,8 @@ describe("S2 会话内归纳", () => {
     env.db.exec(sql);
     expect(await service.undo(r.undoId!, "human")).toMatchObject({ ok: false, code: "E_CAS" });
     expect(getMemory(env, ids[0])?.status).toBe("archived");
-    expect(getMemory(env, r.id!)?.status).toBe("active");
+    expect(getStoredMemory(env, r.id!)?.status).toBe("active");
+    expect(getMemory(env, r.id!)).toBeNull();
     expect(listDistillGroups(env, "done")).toHaveLength(1);
   });
 
@@ -228,6 +259,7 @@ describe("S2 会话内归纳", () => {
     const groupId = service.backlog().groups[0].groupId;
     const r = await service.submitDistill({ groupId, summary: "量子计算机明年将全面取代传统服务器架构" }, "agent");
     expect(r).toMatchObject({ ok: true, verdict: "skipped" });
+    expect(service.activity.snapshot()).toMatchObject({ running: false, failed: false, outcome: "checked" });
     expect(r.coverage!).toBeLessThan(0.8);
     expect(service.listCandidates("pending")).toHaveLength(0);
     expect(service.curateLine("new")).toBe("");
@@ -266,6 +298,7 @@ describe("S2 会话内归纳", () => {
     const r = await service.submitDistill({ groupId: gid, summary: "量子计算机明年将全面取代传统服务器架构" }, "agent");
     expect(r.ok).toBe(true);
     expect(r.verdict).toBe("pending");
+    expect(service.activity.snapshot()).toMatchObject({ running: false, failed: false, outcome: "pending" });
     expect(r.coverage!).toBeLessThan(0.8);
     // 挂着待审候选时不再出现在待归纳清单里
     expect(service.backlog().groups.length).toBe(0);

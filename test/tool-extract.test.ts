@@ -33,6 +33,7 @@ afterEach(() => {
 describe("weave_extract 的 LLM 可用性", () => {
   it("没有 provider 时显式返回 E_UNAVAILABLE，并指向 weave_remember", async () => {
     expect(service.llmCall).toBeNull();
+    expect(await tool.handler({}, { agent: { session: { id: 'empty' } } })).toMatchObject({ ok: false, code: 'E_UNAVAILABLE' });
     const r = (await tool.handler({}, exec)) as {
       ok: boolean;
       code?: string;
@@ -43,6 +44,11 @@ describe("weave_extract 的 LLM 可用性", () => {
     expect(r.code).toBe("E_UNAVAILABLE");
     expect(r.message).toContain("LLM");
     expect(r.hint).toContain("weave_remember");
+  });
+
+  it('模型调用失败不能误报未配置', async () => {
+    service.llmCall = async () => { throw new Error('offline'); };
+    expect(await tool.handler({}, exec)).toMatchObject({ ok: false, hint: expect.stringContaining('模型调用状态') });
   });
 
   it("宿主注入 provider 后真的走抽取并生成候选", async () => {

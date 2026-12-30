@@ -2,7 +2,7 @@
  * 可选的真语义模型（本地 ONNX），由设置页「一键下载」安装到数据目录。
  * 模型权重（20+ MB 起）不随包：首次联网下载到数据目录，之后完全离线。
  * 推理内核（@huggingface/transformers + onnxruntime 五平台原生库）随包放在 lib/vendor/；
- * 包内没有或加载失败时退回 node_modules，再不行就退回内置 local-hash。
+ * 包内没有或加载失败时退回 node_modules，不可用时报告错误，不自动换模型。
  * 目录结构（与 transformers.js 的 localModelPath 约定一致）：
  *   <dataDir>/models/<modelId>
  *     config.json  tokenizer.json  tokenizer_config.json  special_tokens_map.json
@@ -10,13 +10,16 @@
  *     manifest.json   ← 安装完成才写；记录每个文件的大小与 sha256，之后用来校验
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, copyFileSync, existsSync, mkdtempSync, readSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { rename } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { EmbeddingProvider } from "./vector";
 import { bundledVendorDir } from "./vendor-path";
 
 /** 设置页「向量来源」里的第三项 */
+import { embeddingFingerprint } from "./vector-generation";
+
 export const LOCAL_MODEL_PROVIDER = "local-model";
 /** 默认模型（中文小模型，512 维，int8 量化后约 23 MB） */
 export const LOCAL_MODEL_ID = "bge-small-zh-v1.5";
@@ -25,6 +28,8 @@ export interface LocalModelSpec {
   id: string;
   /** Hugging Face 上的 ONNX 转换仓库 */
   repo: string;
+  revision?: string;
+  hashes?: Record<string, string>;
   dimensions: number;
   /** 参考体积（下载前估算进度用；实际以 Content-Length 为准） */
   approxBytes: number;
@@ -40,11 +45,21 @@ export interface LocalModelSpec {
   note: string;
 }
 
+export const LOCAL_MODEL_REVISION = "75c43b069aac4d136ba6bc1122f995fedcfd2781";
+
 /** 可下载的模型清单。加到这里的模型会直接出现在设置页下拉里。 */
 export const LOCAL_MODELS: LocalModelSpec[] = [
   {
     id: "bge-small-zh-v1.5",
     repo: "Xenova/bge-small-zh-v1.5",
+    revision: LOCAL_MODEL_REVISION,
+    hashes: {
+      "config.json": "d4193ead3a810fd694fa8a31d7fc72fbaebc0668b603e398734bf2f6538ff42f",
+      "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
+      "tokenizer_config.json": "e6f3b96db926a37d4039995fbf5ad17de158dfb8f6343d607e4dbaad18d75f5a",
+      "special_tokens_map.json": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+      "onnx/model_quantized.onnx": "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc"
+    },
     dimensions: 512,
     approxBytes: 24451175,
     langs: "zh",
@@ -86,17 +101,15 @@ export function getLocalModel(id?: string): LocalModelSpec {
   return LOCAL_MODELS.find((m) => m.id === id) ?? LOCAL_MODELS[0];
 }
 
-export const LOCAL_MODEL_REVISION = "main";
-
 /** 国内网络常需要镜像；可用 MEMWEAVE_MODEL_ENDPOINT 覆盖 */
 export const DEFAULT_MODEL_ENDPOINT = "https://huggingface.co";
-/** 直连不通时自动尝试的镜像（国内网络常见） */
+/** 可显式指定的镜像，不自动请求 */
 export const MIRROR_MODEL_ENDPOINT = "https://hf-mirror.com";
 export const MODEL_ENDPOINT_ENV = "MEMWEAVE_MODEL_ENDPOINT";
 
 /**
  * 连接超时：只等响应头，8 秒没动静就放弃这个源。
- * 多个源是并发的（谁先给响应头就用谁），所以正常情况下第一个源卡住不会拖慢界面。
+ * 只访问指定源，避免向未选择的第三方镜像发请求。
  */
 const CONNECT_TIMEOUT_MS = 8000;
 
@@ -127,6 +140,9 @@ export interface LocalModelStatus {
   /** 目录（给用户看，也方便手动放文件） */
   dir: string;
   installed: boolean;
+  revision?: string;
+  integrity: "missing" | "invalid" | "verified" | "legacy";
+  runtime: "idle" | "loading" | "ready" | "failed";
   /** 已下载字节数与文件数 */
   bytes: number;
   files: number;
@@ -155,6 +171,7 @@ interface Manifest {
   id: string;
   provider: string;
   dimensions: number;
+  revision?: string;
   installedAt: number;
   files: Record<string, { size: number; sha256: string }>;
 }
@@ -178,7 +195,7 @@ const installJobs = new Map<string, Promise<unknown>>();
 const installErrors = new Map<string, string>();
 
 function jobKey(dataDir: string, id: string): string {
-  return dataDir + "|" + id;
+  return resolve(localModelDir(dataDir, id));
 }
 
 /** 某个模型是否正在下载（进程内判断；跨进程以 .download.json 为准） */
@@ -230,10 +247,13 @@ export function localModelStatus(dataDir: string, id = LOCAL_MODEL_ID): LocalMod
     ramGb: spec.ramGb,
     dir,
     installed: false,
+    revision: spec.revision ?? manifest?.revision,
+    integrity: existsSync(join(dir, "manifest.json")) ? "invalid" : "missing",
+    runtime: runtimeState.get(resolve(dir)) ?? "idle",
     bytes: 0,
     files: 0,
     totalFiles: LOCAL_MODEL_FILES.length,
-    downloading: Boolean(progress),
+    downloading: Boolean(progress) || installing,
     installing,
     currentFile: progress?.file,
     doneFiles: progress?.doneFiles,
@@ -253,21 +273,45 @@ export function localModelStatus(dataDir: string, id = LOCAL_MODEL_ID): LocalMod
   }
   let bytes = 0;
   let files = 0;
-  for (const [rel, meta] of Object.entries(manifest.files)) {
+  if (manifest.id !== spec.id || manifest.provider !== LOCAL_MODEL_PROVIDER || manifest.dimensions !== spec.dimensions ||
+      !manifest.files || Object.keys(manifest.files).length !== LOCAL_MODEL_FILES.length ||
+      (spec.revision && manifest.revision && manifest.revision !== spec.revision)) {
+    return { ...base, error: "模型安装清单无效或版本不匹配" };
+  }
+  for (const rel of LOCAL_MODEL_FILES) {
+    const meta = manifest.files[rel];
+    if (!meta || !/^[a-f0-9]{64}$/.test(meta.sha256) || (spec.hashes && spec.hashes[rel] !== meta.sha256)) {
+      return { ...base, bytes, files, error: "模型清单校验失败：" + rel };
+    }
     try {
       const st = statSync(join(dir, rel));
-      if (st.size !== meta.size) return { ...base, bytes, files, error: "文件大小与安装清单不一致：" + rel };
+      if (!st.isFile() || !st.size || st.size !== meta.size) return { ...base, bytes, files, error: "文件大小与安装清单不一致：" + rel };
+      if (hashFile(join(dir, rel), st) !== meta.sha256) return { ...base, bytes, files, error: "SHA256 校验失败：" + rel };
       bytes += st.size;
       files += 1;
     } catch {
       return { ...base, bytes, files, error: "缺少文件：" + rel };
     }
   }
-  return { ...base, installed: true, bytes, files, downloading: false };
+  return { ...base, installed: true, integrity: spec.hashes ? "verified" : "legacy", bytes, files, downloading: Boolean(progress) };
 }
 
-function sha256(buf: Uint8Array): string {
-  return createHash("sha256").update(buf).digest("hex");
+// 状态轮询复用未变化文件的摘要；分块读取，避免大模型整文件常驻。
+const verified = new Map<string, { stamp: string; digest: string }>();
+function hashFile(path: string, st = statSync(path)): string {
+  const stamp = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":");
+  const cached = verified.get(path);
+  if (cached?.stamp === stamp) return cached.digest;
+  const hash = createHash("sha256");
+  const buf = Buffer.allocUnsafe(Math.min(st.size, 1024 * 1024));
+  const fd = openSync(path, "r");
+  try {
+    let n;
+    while ((n = readSync(fd, buf)) > 0) hash.update(buf.subarray(0, n));
+  } finally { closeSync(fd); }
+  const digest = hash.digest("hex");
+  verified.set(path, { stamp, digest });
+  return digest;
 }
 
 function modelEndpoint(env: Record<string, string | undefined> = process.env): string {
@@ -281,7 +325,7 @@ export function modelFileUrl(
 ): string {
   const endpoint = (opts.endpoint ?? DEFAULT_MODEL_ENDPOINT).replace(/\/+$/, "");
   const repo = opts.repo ?? LOCAL_MODELS[0].repo;
-  const revision = opts.revision ?? LOCAL_MODEL_REVISION;
+  const revision = opts.revision ?? LOCAL_MODELS.find(m => m.repo === repo)?.revision ?? "main";
   return endpoint + "/" + repo + "/resolve/" + revision + "/" + file;
 }
 
@@ -291,6 +335,8 @@ export interface InstallLocalModelOptions {
   modelId?: string;
   /** 覆盖下载源（镜像、内网缓存） */
   endpoint?: string;
+  /** 仅从该目录复制清单文件，绝不回退到下载。 */
+  offlineDir?: string;
   fetchImpl?: typeof fetch;
   /** 连接超时毫秒数（测试用；默认 8 秒） */
   connectTimeoutMs?: number;
@@ -306,193 +352,113 @@ function writeProgress(dir: string, p: Progress): void {
   }
 }
 
-/**
- * 下载并安装本地模型。
- * 只写 `<dataDir>/models/<id>/`，失败不会留下「半装好」的 manifest；
- * 中途失败保留已下载文件，重试会跳过大小已对上的那些（断点续传的简化版）。
- * 下载过程把字节数写进 `.download.json`，设置页据此画进度条。
- */
-export async function installLocalModel(
-  opts: InstallLocalModelOptions,
-): Promise<{ ok: boolean; message: string; status?: LocalModelStatus }> {
+type InstallResult = { ok: boolean; message: string; status?: LocalModelStatus };
+
+export async function installLocalModel(opts: InstallLocalModelOptions): Promise<InstallResult> {
   const spec = getLocalModel(opts.modelId);
-  const dir = localModelDir(opts.dataDir, spec.id);
-  const doFetch =
-    opts.fetchImpl ??
-    (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as typeof fetch) : undefined);
-  if (!doFetch) return { ok: false, message: "当前运行时没有 fetch，无法下载模型" };
+  if (opts.modelId && opts.modelId !== spec.id) return { ok: false, message: "未知本地模型" };
+  const key = jobKey(opts.dataDir, spec.id);
+  if (installJobs.has(key)) return { ok: false, message: "此模型正在安装" };
+  installErrors.delete(key);
+  const job = Promise.resolve().then(() => stageModel(opts, spec)).catch((e: unknown) => ({
+    ok: false, message: e instanceof Error ? e.message : String(e),
+  })).finally(() => installJobs.delete(key));
+  installJobs.set(key, job);
+  const result = await job;
+  if (!result.ok) installErrors.set(key, result.message);
+  return { ...result, status: localModelStatus(opts.dataDir, spec.id) };
+}
 
-  try {
-    mkdirSync(join(dir, "onnx"), { recursive: true });
-  } catch (e) {
-    return { ok: false, message: "无法创建模型目录：" + String(e) };
+async function stageModel(opts: InstallLocalModelOptions, spec: LocalModelSpec): Promise<InstallResult> {
+  const live = localModelDir(opts.dataDir, spec.id);
+  if (opts.offlineDir === undefined && localModelReady(opts.dataDir, spec.id)) {
+    rmSync(join(live, ".download.json"), { force: true });
+    return { ok: true, message: "模型已安装" };
   }
-
-  // 总量用清单里的实测体积：不再逐个 HEAD（慢网络下 HEAD 能拖十几秒
-  // 用户会盯着 0% 以为卡死）。误差几个百分点，进度条上无所谓。
-  const bytesTotal = Math.max(1, spec.approxBytes);
-  let completedBytes = 0;
-
-  const files: Record<string, { size: number; sha256: string }> = {};
-  let index = 0;
+  const root = localModelRoot(opts.dataDir);
+  mkdirSync(root, { recursive: true });
+  const stage = mkdtempSync(join(root, ".install-"));
+  const backup = stage + ".previous";
+  const files: Manifest["files"] = {};
+  const bytesTotal = spec.approxBytes;
+  let bytesDone = 0;
   try {
-    for (const rel of LOCAL_MODEL_FILES) {
-      index += 1;
-      const dest = join(dir, rel);
-      writeProgress(dir, { model: spec.id, file: rel, doneFiles: index - 1, bytesDone: completedBytes, bytesTotal });
-
-      let buf: Uint8Array | null = null;
-      try {
-        const st = statSync(dest);
-        if (st.size > 0) buf = new Uint8Array(readFileSync(dest));
-      } catch {
-        buf = null;
+    mkdirSync(join(stage, "onnx"));
+    mkdirSync(live, { recursive: true });
+    for (const [index, file] of LOCAL_MODEL_FILES.entries()) {
+      const path = join(stage, file);
+      const progress = () => writeProgress(live, { model: spec.id, file, doneFiles: index, bytesDone, bytesTotal });
+      progress();
+      if (opts.offlineDir !== undefined) {
+        if (!opts.offlineDir.trim()) throw new Error("离线目录不能为空");
+        copyFileSync(join(opts.offlineDir, file), path);
+        bytesDone += statSync(path).size;
+      } else {
+        const endpoint = opts.endpoint ?? modelEndpoint();
+        const url = modelFileUrl(file, { repo: spec.repo, endpoint, revision: spec.revision });
+        await downloadFile(opts.fetchImpl ?? globalThis.fetch, url, path, delta => {
+          bytesDone += delta;
+          progress();
+        }, opts.connectTimeoutMs);
       }
-      if (!buf) {
-        const endpoints = Array.from(
-          new Set([
-            (opts.endpoint ?? modelEndpoint()).replace(/\/+$/, ""),
-            DEFAULT_MODEL_ENDPOINT,
-            MIRROR_MODEL_ENDPOINT,
-          ]),
-        );
-        let lastError = "";
-        let fileBytes = 0;
-        try {
-          const got = await downloadFile(
-            doFetch,
-            endpoints.map((endpoint) => modelFileUrl(rel, { repo: spec.repo, endpoint })),
-            dest,
-            (delta) => {
-              fileBytes += delta;
-              writeProgress(dir, {
-                model: spec.id,
-                file: rel,
-                doneFiles: index - 1,
-                bytesDone: completedBytes + fileBytes,
-                bytesTotal,
-              });
-            },
-            opts.connectTimeoutMs,
-          );
-          buf = got.data;
-        } catch (e) {
-          lastError = e instanceof Error ? e.message : String(e);
-        }
-        if (!buf) throw new Error("下载 " + rel + " 失败：" + lastError);
-      }
-      completedBytes += buf.byteLength;
-      writeProgress(dir, { model: spec.id, file: rel, doneFiles: index, bytesDone: completedBytes, bytesTotal });
-      files[rel] = { size: buf.byteLength, sha256: sha256(buf) };
-      opts.onProgress?.({ file: rel, index, total: LOCAL_MODEL_FILES.length, bytes: buf.byteLength });
+      const size = statSync(path).size;
+      const sha256 = hashFile(path);
+      if (!size || (spec.hashes && spec.hashes[file] !== sha256)) throw new Error("SHA256 校验失败：" + file);
+      files[file] = { size, sha256 };
+      opts.onProgress?.({ file, index: index + 1, total: LOCAL_MODEL_FILES.length, bytes: size });
     }
-    const manifest: Manifest = {
-      id: spec.id,
-      provider: LOCAL_MODEL_PROVIDER,
-      dimensions: spec.dimensions,
-      installedAt: Date.now(),
-      files,
-    };
-    writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
-    rmSync(join(dir, ".download.json"), { force: true });
-    return { ok: true, message: "已安装 " + spec.id, status: localModelStatus(opts.dataDir, spec.id) };
-  } catch (e) {
-    rmSync(join(dir, ".download.json"), { force: true });
-    return {
-      ok: false,
-      message: e instanceof Error ? e.message : String(e),
-      status: localModelStatus(opts.dataDir, spec.id),
-    };
+    const manifest: Manifest = { id: spec.id, provider: LOCAL_MODEL_PROVIDER, dimensions: spec.dimensions,
+      revision: spec.revision, installedAt: Date.now(), files };
+    writeFileSync(join(stage, "manifest.json"), JSON.stringify(manifest, null, 2));
+    const pipe = await loadPipeline(stage);
+    try { await infer(pipe, "MemWeave embedding probe", spec.dimensions); }
+    finally { await pipe.dispose?.(); }
+    rmSync(join(live, ".download.json"), { force: true });
+    // Windows 上 ORT 释放文件句柄可能晚于 dispose。在换出旧目录之前完成重试。
+    const ready = stage + ".ready";
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(stage, ready); break; }
+      catch (e) {
+        if (attempt >= 5 || !["EPERM", "EBUSY", "EACCES"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+        await new Promise(done => setTimeout(done, 20 * 2 ** attempt));
+      }
+    }
+    try {
+      renameSync(live, backup);
+      try { renameSync(ready, live); }
+      catch (e) { renameSync(backup, live); throw e; }
+    } finally { rmSync(ready, { recursive: true, force: true }); }
+    invalidatePipeline(live);
+    try { rmSync(backup, { recursive: true, force: true }); } catch { /* 保留旧副本 */ }
+    return { ok: true, message: "已安装 " + spec.id };
+  } finally {
+    try { rmSync(join(live, ".download.json"), { force: true }); } catch { /* best effort */ }
+    rmSync(stage, { recursive: true, force: true });
+    for (const rel of LOCAL_MODEL_FILES) verified.delete(join(stage, rel));
   }
 }
 
-/**
- * 流式下载一个文件：多源并发取「第一个给出响应头」的，另一个立刻掐掉。
- * 边写边报进度；返回完整字节（用于算 sha256）与真正用上的源。
- * 并发而不是依次重试，是因为国内直连 huggingface.co 常见「连上了但几十秒不给响应」
- * 依次试会把进度条按在 0% 一分钟；并发时镜像通常 1–2 秒就能把第一个字节送上来。
- * 超时只约束「等响应头」这一段，一旦开始传数据就不再计时，慢速大文件不会被误杀。
- */
-async function downloadFile(
-  doFetch: typeof fetch,
-  urls: string[],
-  dest: string,
-  onChunk: (bytes: number) => void,
-  connectTimeoutMs = CONNECT_TIMEOUT_MS,
-): Promise<{ data: Uint8Array; url: string }> {
-  const ctrls = urls.map(() => new AbortController());
-  const timers = ctrls.map((c) => setTimeout(() => c.abort(), connectTimeoutMs));
-  const errors: string[] = [];
-  const attempts = urls.map((url, i) =>
-    doFetch(url, { signal: ctrls[i].signal }).then((res) => {
-      if (!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "无响应") + "（" + url + "）");
-      return { res, i };
-    }),
-  );
-  let picked: { res: Response; i: number } | null = null;
+async function downloadFile(doFetch: typeof fetch, url: string, dest: string, onChunk: (n: number) => void,
+  connectTimeoutMs = CONNECT_TIMEOUT_MS): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), connectTimeoutMs);
+  let res: Response;
+  try { res = await doFetch(url, { signal: controller.signal }); }
+  catch (e) { if (controller.signal.aborted) throw new ConnectTimeout([url]); throw e; }
+  finally { clearTimeout(timer); }
+  if (!res.ok || !res.body) throw new Error("下载失败 HTTP " + res.status);
+  if (res.headers.get("content-type")?.includes("text/html")) throw new Error("下载源返回网页");
+  const reader = res.body.getReader();
+  const fd = openSync(dest, "w");
   try {
-    picked = await Promise.any(
-      attempts.map((p) =>
-        p.catch((e: unknown) => {
-          errors.push(e instanceof Error ? e.message : String(e));
-          throw e;
-        }),
-      ),
-    );
-  } catch {
-    const timedOut = ctrls.every((c) => c.signal.aborted);
-    throw timedOut ? new ConnectTimeout(urls) : new Error(errors.join("；") || "下载失败");
-  } finally {
-    timers.forEach((t) => clearTimeout(t));
-    // 只保留获胜的那条连接，其余立即断开
-    ctrls.forEach((c, i) => {
-      if (!picked || picked.i !== i) c.abort();
-    });
-  }
-  const res = picked.res;
-  const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
-  if (ctype.includes("text/html")) throw new Error("返回的是网页而不是文件（检查下载源）");
-
-  const part = dest + ".part";
-  const fd = openSync(part, "w");
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    if (res.body && typeof res.body.getReader === "function") {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          writeSync(fd, value);
-          chunks.push(value);
-          total += value.byteLength;
-          onChunk(value.byteLength);
-        }
-      }
-    } else {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      writeSync(fd, buf);
-      chunks.push(buf);
-      total += buf.byteLength;
-      onChunk(buf.byteLength);
+    for (;;) {
+      const idle = setTimeout(() => controller.abort(), 60000);
+      const { done, value } = await reader.read().finally(() => clearTimeout(idle));
+      if (done) break;
+      if (writeSync(fd, value) !== value.byteLength) throw new Error("模型文件写入不完整");
+      onChunk(value.byteLength);
     }
-  } finally {
-    closeSync(fd);
-  }
-  if (total === 0) {
-    rmSync(part, { force: true });
-    throw new Error("内容为空");
-  }
-  renameSync(part, dest);
-
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return { data: out, url: urls[picked.i] };
+  } finally { controller.abort(); closeSync(fd); }
 }
 
 /**
@@ -508,6 +474,7 @@ export function startLocalModelInstall(opts: InstallLocalModelOptions): {
 } {
   const spec = getLocalModel(opts.modelId);
   const key = jobKey(opts.dataDir, spec.id);
+  if (opts.modelId && opts.modelId !== spec.id) return { ok: false, started: false, message: "未知模型" };
   if (installJobs.has(key)) return { ok: true, started: false, message: "这个模型正在下载中" };
   // 先落一次进度：第一次轮询就能看到「downloading」，不用等下第一个文件
   try {
@@ -522,23 +489,17 @@ export function startLocalModelInstall(opts: InstallLocalModelOptions): {
   } catch {
     // 目录建不出来下面 installLocalModel 会返回明确错误
   }
-  installErrors.delete(key);
-  const job = installLocalModel(opts)
-    .then((r) => {
-      if (!r.ok) installErrors.set(key, r.message);
-      return r;
-    })
-    .finally(() => {
-      installJobs.delete(key);
-    });
-  installJobs.set(key, job);
+  void installLocalModel(opts);
   return { ok: true, started: true, message: "已开始下载 " + spec.id };
 }
 
 /** 删除本地模型（设置页「删除模型」） */
 export function removeLocalModel(dataDir: string, id?: string): { ok: boolean; message: string } {
+  if (id && getLocalModel(id).id !== id) return { ok: false, message: "未知模型" };
+  if (localModelInstalling(dataDir, id)) return { ok: false, message: "此模型正在安装" };
   const dir = localModelDir(dataDir, id);
   try {
+    invalidatePipeline(dir);
     rmSync(dir, { recursive: true, force: true });
     return { ok: true, message: "已删除本地模型文件" };
   } catch (e) {
@@ -583,55 +544,96 @@ export async function transformersAvailable(): Promise<{ ok: boolean; version?: 
   }
 }
 
-/**
- * 本地模型 provider。
- * 加载很慢（首次要初始化 onnxruntime + 读几十 MB 权重），所以做成「第一次 generate 时
- * 惰性加载」：配置本身是同步的，设置页保存不会被模型加载卡住。
- */
+type Pipeline = {
+  (text: string, options: Record<string, unknown>): Promise<{ data: Float32Array }>;
+  dispose?(): Promise<void>;
+};
+const runtimeState = new Map<string, LocalModelStatus["runtime"]>();
+const pipelines = new Map<string, { fingerprint: string; loading: Promise<Pipeline>; active: number; retired: boolean }>();
+
+const dtype = "q8";
+const inferenceOptions = { pooling: "mean", normalize: true };
+function localFingerprint(dir: string, spec: LocalModelSpec) {
+  const manifest = readManifest(dir);
+  const digest = (file: string) => manifest?.files?.[file]?.sha256 ?? spec.hashes?.[file];
+  return embeddingFingerprint({ provider: LOCAL_MODEL_PROVIDER, model: spec.id, dimensions: spec.dimensions,
+    revision: spec.revision ?? manifest?.revision, weightsSha256: digest("onnx/model_quantized.onnx"),
+    quantization: dtype, ...inferenceOptions, source: spec.repo,
+    preprocessing: JSON.stringify(["raw-v1", ...LOCAL_MODEL_FILES.map(digest)]) })!;
+}
+
+async function loadPipeline(dir: string): Promise<Pipeline> {
+  const mod = await loadTransformers();
+  // 使用绝对路径，避免并发初始化不同库时相互改写全局 localModelPath。
+  return await mod.pipeline("feature-extraction", resolve(dir).replaceAll("\\", "/"), {
+    dtype, local_files_only: true,
+  }) as Pipeline;
+}
+
+async function infer(pipe: Pipeline, text: string, dims: number): Promise<Float32Array> {
+  const out = await pipe(text, inferenceOptions);
+  const data = Float32Array.from(out.data);
+  if (data.length !== dims || !data.every(Number.isFinite) || !data.some(n => n !== 0)) {
+    throw new Error("本地模型输出维度或数值无效");
+  }
+  return data;
+}
+
+function invalidatePipeline(dir: string): void {
+  const key = resolve(dir);
+  const entry = pipelines.get(key);
+  runtimeState.delete(key);
+  if (!entry) return;
+  pipelines.delete(key);
+  entry.retired = true;
+  if (!entry.active) void entry.loading.then(pipe => pipe.dispose?.()).catch(() => {});
+}
+
 export function createLocalModelEmbeddingProvider(opts: {
-  dataDir: string;
-  modelId?: string;
-  dimensions?: number;
-}): EmbeddingProvider {
+  dataDir: string; modelId?: string; dimensions?: number;
+}): EmbeddingProvider & { dispose(): void; warmup(): Promise<void> } {
   const spec = getLocalModel(opts.modelId);
-  const dimensions = opts.dimensions && opts.dimensions > 0 ? Math.floor(opts.dimensions) : spec.dimensions;
-  const dir = localModelDir(opts.dataDir, spec.id);
-  let pipePromise: Promise<(text: string, options: Record<string, unknown>) => Promise<{ data: Float32Array }>> | null =
-    null;
-
-  const load = async (): Promise<
-    (text: string, options: Record<string, unknown>) => Promise<{ data: Float32Array }>
-  > => {
-    if (pipePromise) return pipePromise;
-    pipePromise = (async () => {
-      const mod = await loadTransformers();
-      mod.env.allowRemoteModels = false;
-      mod.env.allowLocalModels = true;
-      mod.env.localModelPath = localModelRoot(opts.dataDir);
-      const pipe = (await mod.pipeline("feature-extraction", spec.id, { dtype: "q8" })) as (
-        text: string,
-        options: Record<string, unknown>,
-      ) => Promise<{ data: Float32Array }>;
-      return pipe;
-    })();
-    try {
-      return await pipePromise;
-    } catch (e) {
-      pipePromise = null; // 失败不缓存，下次还能重试
-      throw new Error("本地模型加载失败（" + dir + "）：" + (e instanceof Error ? e.message : String(e)));
-    }
-  };
-
+  if ((opts.modelId && spec.id !== opts.modelId) || (opts.dimensions != null && opts.dimensions !== spec.dimensions)) {
+    throw new Error("本地模型或维度不匹配");
+  }
+  const key = jobKey(opts.dataDir, spec.id);
+  const fingerprint = localFingerprint(key, spec);
+  let closed = false;
   return {
-    dimensions,
+    fingerprint,
+    dimensions: spec.dimensions,
     provider: LOCAL_MODEL_PROVIDER,
     model: spec.id,
-    async generate(text: string): Promise<Float32Array> {
-      const pipe = await load();
-      const out = await pipe(text, { pooling: "mean", normalize: true });
-      const data = out?.data;
-      if (!data || data.length === 0) throw new Error("本地模型没有返回向量");
-      return data instanceof Float32Array ? data : Float32Array.from(data as ArrayLike<number>);
+    dispose() { closed = true; invalidatePipeline(key); },
+    async warmup() { await this.generate("MemWeave embedding probe"); },
+    async generate(text) {
+      if (closed) throw new Error("本地模型已关闭");
+      if (fingerprint !== localFingerprint(key, spec)) throw new Error("本地模型已切换");
+      if (pipelines.get(key)?.fingerprint !== fingerprint) invalidatePipeline(key);
+      let entry = pipelines.get(key);
+      if (!entry) {
+        if (!localModelReady(opts.dataDir, spec.id)) throw new Error("本地权重未通过校验");
+        runtimeState.set(key, "loading");
+        entry = { fingerprint, loading: loadPipeline(key), active: 0, retired: false };
+        pipelines.set(key, entry);
+      }
+      entry.active++;
+      try {
+        const pipe = await entry.loading;
+        if (entry.retired || closed) throw new Error("本地模型已切换");
+        const result = await infer(pipe, text, spec.dimensions);
+        if (entry.retired || closed) throw new Error("本地模型已切换");
+        runtimeState.set(key, "ready");
+        return result;
+      } catch (e) {
+        if (pipelines.get(key) === entry) {
+          invalidatePipeline(key);
+          runtimeState.set(key, "failed");
+        }
+        throw e;
+      } finally {
+        if (--entry.active === 0 && entry.retired) void entry.loading.then(pipe => pipe.dispose?.()).catch(() => {});
+      }
     },
   };
 }
@@ -639,6 +641,7 @@ export function createLocalModelEmbeddingProvider(opts: {
 /** 模型文件是否齐（provider 创建前先查一次，省得跑到第一次写入才报错） */
 export function localModelReady(dataDir: string, id?: string): boolean {
   const spec = getLocalModel(id);
+  if (id && spec.id !== id) return false;
   return (
     localModelStatus(dataDir, spec.id).installed &&
     existsSync(join(localModelDir(dataDir, spec.id), "onnx/model_quantized.onnx"))

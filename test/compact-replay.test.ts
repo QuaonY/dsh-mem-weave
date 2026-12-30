@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { invokeRpc } from "../src/host/rpc";
+import { enableHistory } from "../src/store/history";
 import plugin, { needsReplay, buildTools } from "../src/host/index";
 
 type Handler = (payload: unknown, next?: () => unknown) => unknown;
@@ -44,7 +46,140 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+describe("badge/counts 会话轮次", () => {
+  const counts = (sessionId: string) => invokeRpc(plugin.runtime()!.service, "badge/counts", { sessionId });
+
+  it("第三轮身份问答和暂停更新当前轮，不覆盖最近普通注入", async () => {
+    const agent = { session: { id: "a" } };
+    await turn(agent, [user("你好")], 1);
+    await turn(agent, [user("继续")], 2);
+    await turn(agent, [user("你是谁？")], 3);
+    expect(await counts("a")).toMatchObject({ ok: true, turn: 3, injectionTurn: 2, injectionAt: expect.any(Number),
+      chars: expect.any(Number), items: expect.any(Number), injected: expect.any(Boolean),
+      injectMs: expect.any(Number), recallMs: expect.any(Number) });
+    plugin.runtime()!.service.paused = true;
+    await turn(agent, [user("继续")], 9);
+    expect(await counts("a")).toMatchObject({ turn: 9, injectionTurn: 2, injected: false, chars: 0, items: 0 });
+  });
+
+  it("暂停与上次注入同轮号时不复用旧指标，恢复后按会话清除标记", async () => {
+    const service = plugin.runtime()!.service;
+    const agent = { session: { id: "a" } };
+    await service.remember({ level: "user", content: "偏好直接回答" }, "human");
+    await turn(agent, [user("你好")], 0);
+    const last = service.injectState("a");
+    expect(last?.injectChars).toBeGreaterThan(0);
+    service.paused = true;
+    await turn(agent, [user("继续")], 0);
+    await turn({ id: "b" }, [user("继续")], 1);
+    service.paused = false;
+    expect(await counts("a")).toMatchObject({ turn: 0, injected: false, chars: 0, items: 0, injectMs: undefined, recallMs: undefined });
+    expect(await invokeRpc(service, "inject/state", { sessionId: "a" })).toMatchObject({ skipped: true, turn: 0, state: last });
+    await turn(agent, [user("继续")], 1);
+    expect(await counts("a")).toMatchObject({ injected: true, injectionTurn: 1 });
+    expect(await counts("b")).toMatchObject({ injected: false, chars: 0, items: 0 });
+  });
+
+  it("同轮多步、缺失轮号和复用 agent 不串会话", async () => {
+    const agent = { session: { id: "a" } };
+    const messages = [user("你是谁？")];
+    const step = (step: number, turn?: number) => handlers.get("agent/pre-step")!(
+      { agent, messages, turn, step }, () => ({ kind: "enter", messages }));
+    await step(1, 7);
+    await step(2, 7);
+    await step(3);
+    expect(await counts("a")).toMatchObject({ turn: 7, injectionTurn: undefined });
+    agent.session.id = "b";
+    await step(1, 0);
+    expect(await counts("b")).toMatchObject({ turn: 0 });
+    await step(1);
+    await step(2);
+    expect(await counts("b")).toMatchObject({ turn: 1 });
+    expect(await counts("a")).toMatchObject({ turn: 7 });
+    expect(await counts("")).toMatchObject({ turn: undefined, recentWriteItems: undefined });
+  });
+
+  it("仅统计本会话近期写入缓存，去重且有上限", async () => {
+    const service = plugin.runtime()!.service;
+    await service.remember({ level: "user", content: "偏好简明回答" }, "human", { sessionId: "a" });
+    expect(await counts("a")).toMatchObject({ recentWriteItems: 1 });
+    expect(await counts("b")).toMatchObject({ recentWriteItems: 0 });
+    for (let i = 0; i < 25; i++) service.noteSessionWrite("b", "same");
+    expect(await counts("b")).toMatchObject({ recentWriteItems: 1 });
+    for (let i = 0; i < 25; i++) service.noteSessionWrite("b", String(i));
+    expect(await counts("b")).toMatchObject({ recentWriteItems: 20 });
+  });
+});
+
 describe("身份问答与普通召回隔离", () => {
+  it("已到期记忆仍留在库中，但不进入首轮、增量与压缩重放", async () => {
+    const service = plugin.runtime()!.service;
+    const agent = { session: { id: "expiry" } };
+    const text = "本周临时称呼 Zeta";
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const saved = await service.remember({ level: "user", content: text, validTo: now + 5000 }, "human", { sessionId: "expiry" });
+      expect(JSON.stringify(await turn(agent, [user("你好")], 1))).toContain(text);
+      clock.mockReturnValue(now + 5000);
+      expect(JSON.stringify(await turn(agent, [user("Zeta")], 2))).not.toContain(text);
+      expect(JSON.stringify(await turn(agent, [checkpoint(), user("Zeta")], 3))).not.toContain(text);
+      expect(JSON.stringify(await turn({ id: "fresh" }, [user("Zeta")], 1))).not.toContain(text);
+      expect(service.getMemory(saved.id!)?.content).toBe(text);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("时点查询只返回当时可见的版本，工具和注入一致", async () => {
+    const { service, env } = plugin.runtime()!;
+    const agent = { session: { id: "past", project: "alpha" } };
+    const at = Date.now() - 60000;
+    const query = `截至 ${new Date(at).toISOString()} orbitport`;
+    const tool = buildTools(service).find(t => t.descriptor.name === "weave_recall")!;
+    const saved = await service.remember({ level: "fact", project: "alpha", content: "orbitport 8801" }, "human");
+    await service.remember({ level: "fact", project: "beta", content: "orbitport 9901" }, "human");
+    env.db.prepare("UPDATE fact SET valid_from=?").run(at-10);
+    expect(await tool.handler({ query }, { agent })).toMatchObject({ mode: "history", unknown: true });
+    enableHistory(env);
+    expect((await service.revise(saved.id!, { content: "orbitport 8802" }, "human")).ok).toBe(true);
+    const text = JSON.stringify(await turn(agent, [user(query)], 1));
+    expect(text).toContain("orbitport 8801");
+    expect(text).not.toMatch(/orbitport (?:8802|9901)/);
+    expect(await tool.handler({ query }, { agent })).toMatchObject({ mode: "history", hits: [{ content: "orbitport 8801" }] });
+    const mixed = query + "？现在呢？";
+    const comparison = JSON.stringify(await turn(agent, [user(mixed)], 2));
+    expect(comparison).toContain("orbitport 8801");
+    expect(comparison).toContain("orbitport 8802");
+    expect(comparison).not.toContain("orbitport 9901");
+    expect(await tool.handler({ query: mixed }, { agent })).toMatchObject({ mode: "comparison", historicalHits: [{ content: "orbitport 8801" }], currentHits: [{ content: "orbitport 8802" }] });
+    expect(JSON.stringify(await turn(agent, [user("orbitport")], 3))).toContain("orbitport 8802");
+  });
+
+  it("过去与现在的偏好分开取证，未启用历史时只回答现在", async () => {
+    const { service, env } = plugin.runtime()!;
+    const agent = { session: { id: "coffee-tea", project: "alpha" } };
+    const at = Date.now() - 60000;
+    const query = `截至 ${new Date(at).toISOString()} 我喜欢什么？现在喜欢什么？`;
+    const tool = buildTools(service).find(t => t.descriptor.name === "weave_recall")!;
+    await service.remember({ level: "fact", content: "什么是缓存：临时存储" }, "human");
+    env.db.prepare("UPDATE fact SET valid_from=?").run(at - 1);
+    const saved = await service.remember({ level: "user", content: "用户喜欢咖啡" }, "human");
+    env.db.prepare("UPDATE user SET valid_from=? WHERE id=?").run(at - 1, saved.id!);
+    expect(await tool.handler({ query }, { agent })).toMatchObject({ historyUnknown: true, historicalHits: [], currentHits: [{ content: "用户喜欢咖啡" }] });
+    enableHistory(env);
+    await service.revise(saved.id!, { content: "用户喜欢茶" }, "human");
+    const result = service.renderTurn({ query, first: true, baseline: new Map(), sessionId: "coffee-tea" });
+    expect(JSON.parse(result.s3)).toMatchObject({ historicalEvidence: ["用户喜欢咖啡"], currentEvidence: ["用户喜欢茶"] });
+    expect(await tool.handler({ query }, { agent })).toMatchObject({ historicalHits: [{ content: "用户喜欢咖啡" }], currentHits: [{ content: "用户喜欢茶" }] });
+    expect(await tool.handler({ query: "我以前喜欢什么，现在呢？" }, { agent })).toMatchObject({ historyUnknown: true, historicalHits: [], currentHits: [{ content: "用户喜欢茶" }] });
+  });
+
+  it("英文偏好请求不把无关履历当偏好", async () => {
+    await plugin.runtime()!.service.remember({ level: "user", content: "履历：维护过 ZX77" }, "human");
+    const text = JSON.stringify(await turn({ id: "pref-only" }, [user("what is my preference?")], 1));
+    expect(text).not.toContain("ZX77");
+    expect(text).toContain("没有可靠证据");
+  });
+
   it("截图问法隔离画像、账号和履历；普通问题恢复召回", async () => {
     const service = plugin.runtime()!.service;
     const agent = { session: { id: "identity-session" } };
@@ -204,6 +339,35 @@ describe("首轮与恢复召回", () => {
 });
 
 describe("压缩后重放", () => {
+  it("重放账本只记追加块，按裁剪后实际可见的正文计数", async () => {
+    const service = plugin.runtime()!.service;
+    const sessionId = "replay-budget";
+    service.config.budget.snapshotMaxChars = 400;
+    for (const content of ["蓝色".repeat(130), "第二条被裁掉"]) {
+      await service.remember({ level: "fact", content }, "human", { sessionId });
+    }
+    const out = service.renderTurn({ sessionId, first: true, replay: true, baseline: new Map(), turn: 1 });
+    const extra = service.replayBlock(sessionId);
+    expect(extra).toHaveLength(200);
+    expect(extra).not.toContain("第二条被裁掉");
+    expect(out.s2.endsWith(extra)).toBe(true);
+    expect(service.ledger(sessionId).find(s => s.segment === "s2-replay")).toMatchObject({ chars: 200, items: 1, trimmed: 1 });
+    const base = out.result.segments.filter(s => s.name !== "s1-persona").reduce((n,s) => n + s.items, 0);
+    expect(await invokeRpc(service, "badge/counts", { sessionId })).toMatchObject({ items: base + 1, chars: out.s2.length + out.s3.length });
+  });
+
+  it("项目和待整理提示仅计字数，不计为记忆", () => {
+    const service = plugin.runtime()!.service;
+    const sessionId = "only-hints";
+    service.noteSessionProject(sessionId, "示例");
+    const first = service.renderTurn({ sessionId, first: true, replay: true, baseline: new Map() });
+    expect(first.s2).toContain("示例");
+    expect(service.injectState(sessionId)).toMatchObject({ injectItems: 0, injectChars: first.s2.length });
+    vi.spyOn(service, "curateLine").mockReturnValue("待整理提示");
+    const next = service.renderTurn({ sessionId, first: false, baseline: new Map() });
+    expect(service.ledger(sessionId).find(s => s.segment === "s3-curate")).toMatchObject({ chars: 5, items: 0 });
+    expect(service.injectState(sessionId)).toMatchObject({ injectItems: 0, injectChars: next.s3.length });
+  });
   it("压缩后下一轮重发 S2，附本会话写过的记忆和查过的项目", async () => {
     const service = plugin.runtime()!.service;
     const agent = { id: "a1", session: { id: "s-replay", project: "忆织" } };

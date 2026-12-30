@@ -96,6 +96,8 @@ const LAYER_INDEXES = (table: string): string[] => [
 const LAYER_NAMES: Level[] = ["soul", "user", "project", "fact", "lesson", "topic", "rules"];
 
 export const SCHEMA_SQL: string[] = [
+  // 画像覆盖层：description 存用户文本，其他键仅记录被排除的来源版本。
+  "CREATE TABLE IF NOT EXISTS profile_overrides (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
   // ---------- 人格（单行） ----------
   "CREATE TABLE IF NOT EXISTS persona (" +
     "id INTEGER PRIMARY KEY CHECK (id = 1)," +

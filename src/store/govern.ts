@@ -26,6 +26,7 @@ import {
   getPersona,
   insertCandidate,
   insertConflict,
+  getCandidate,
   insertMemory,
   listRecentByLevel,
   newId,
@@ -210,6 +211,55 @@ export function sameValidity(old: MemoryEntry | null, input: Pick<WriteInput, "v
   return !old || (old.validTo === end && (old.validFrom == null || old.validFrom <= now));
 }
 
+type Fact = Pick<WriteInput, "level" | "project" | "section" | "semanticKey" | "content" | "validTo">;
+
+export function factScope(e: Omit<Fact, "content" | "validTo">) {
+  return { level: e.level, project: e.project?.trim() || null, section: e.section?.trim() || null, semanticKey: e.semanticKey?.trim() || null };
+}
+
+export function factRisk(content: string, level: Level) {
+  return {
+    dangerousLevel: level === "rules" || level === "soul",
+    deleteNature: DELETE_NATURE.test(content),
+    speculative: SPECULATION.test(content),
+    uncertain: UNCERTAIN_UPDATE.test(content) || /(?:临时命令|仅本次|只是举例|以下是引用|据说|听说|假设|如果|(?:他|她)说[：:“"])/.test(content),
+  };
+}
+
+/** 仅判定占位关系；恢复、改写、送审或拒绝由各入口按权限决定。 */
+export function inspectFact(env: WeaveEnv, input: Fact, excludeId?: string) {
+  const scope = factScope(input);
+  const hash = contentHash(input.content.trim());
+  const match = findScopedByHash(env, hash, scope);
+  const occupied = match && match.id !== excludeId ? match : null;
+  const contenders = scope.semanticKey ? findConflictingSemanticKey(env, scope.semanticKey, scope).filter(e => e.id !== excludeId) : [];
+  const item = preferenceItem(input);
+  const compatible = !!item && contenders.every(e => preferenceItem(e) && sameValidity(e, input));
+  const duplicate = occupied?.status === "active" ? occupied : compatible ? contenders.find(e => preferenceItem(e) === item) : undefined;
+  const conflict = contenders.find(e => !compatible && e.id !== duplicate?.id);
+  const action = occupied && !sameValidity(occupied, input) ? "validity-mismatch" : duplicate ? "duplicate" : conflict ? "conflict" : occupied ? "restore" : "insert";
+  return { scope, hash, occupied, contenders, compatible, duplicate, action, target: duplicate ?? conflict ?? occupied } as const;
+}
+
+// 只合并同一提案，不因重投刷新创建时间、证据或绝对期限。
+function repeatProposal(env: WeaveEnv, proposal: CandidateRow) {
+  const rows = env.db.prepare(
+    "SELECT id FROM candidates WHERE verdict=? AND level=? AND reason=? AND content=? AND valid_to IS ? AND merged_into IS NULL",
+  ).all(proposal.verdict, proposal.level, proposal.reason, proposal.content, proposal.validTo ?? null);
+  for (const { id } of rows) {
+    const prior = getCandidate(env, String(id));
+    if (prior && prior.project === proposal.project && prior.section === proposal.section && prior.semanticKey === proposal.semanticKey &&
+        prior.tier === proposal.tier && prior.importance === proposal.importance && JSON.stringify(prior.keywords) === JSON.stringify(proposal.keywords) &&
+        JSON.stringify(prior.evidence) === JSON.stringify(proposal.evidence)) return prior;
+  }
+}
+
+export function trustedTarget(env: WeaveEnv, e: MemoryEntry, input: Fact) {
+  return e.status === "active" && e.tier !== "core" && !(e as MemoryEntry & { is_sensitive?: number }).is_sensitive &&
+    sameValidity(e, input) && !DELETE_NATURE.test(e.content) &&
+    !listConflicts(env, "open").some(c => c.contenders.some(t => t.id === e.id));
+}
+
 // 语义键只是分组提示，不是覆盖授权。只识别已知单值模板或主体不变的明确纠正。
 function singleValueCorrection(old: MemoryEntry, content: string): boolean {
   const key = old.semanticKey?.trim() ?? "";
@@ -259,7 +309,7 @@ export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor):
       actor,
       action: "memory.write",
       target: extra.target ?? "-",
-      after: content.slice(0, 200),
+      after: o.code === "E_SENSITIVE" ? undefined : content.slice(0, 200),
       reason: (o.code ?? "ok") + (extra.reason ? " / " + extra.reason : ""),
       // 轮后通知按会话圈定窗口；sessionTag 形如 `<sessionId>#<turn>`
       sessionId: input.sessionTag ? input.sessionTag.split("#")[0] : undefined,
@@ -289,50 +339,35 @@ export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor):
     return o;
   }
 
-  const hash = contentHash(content);
-
-  const semKey = input.semanticKey?.trim() || null;
-  input = { ...input, project: input.project?.trim() || null, section: input.section?.trim() || null, semanticKey: semKey };
-  const sameScope = (e: MemoryEntry) => (e.project?.trim() || null) === input.project &&
-    (e.section?.trim() || null) === input.section && (e.semanticKey?.trim() || null) === semKey;
-  const contenders = semKey ? findConflictingSemanticKey(env, semKey, input) : [];
+  const { scope, hash, occupied, contenders, compatible, duplicate } = inspectFact(env, { ...input, content });
+  const semKey = scope.semanticKey;
+  input = { ...input, ...scope, content };
+  const sameScope = (e: MemoryEntry) => JSON.stringify(factScope(e)) === JSON.stringify(scope);
   const strictMode = personaCfg.strict === true;
   const human = actor === "human";
-  const dangerousLevel = input.level === "rules" || input.level === "soul";
-  const deleteNature = DELETE_NATURE.test(content);
+  const { dangerousLevel, deleteNature, uncertain, speculative } = factRisk(content, input.level);
   const confirmCats = new Set(input.requireConfirmFor ?? ["rules", "soul", "delete"]);
   const protectedWrite = strictMode || dangerousLevel || deleteNature || confirmCats.has(input.level) || input.autoAccept === false;
 
   // ② 有效期不是唯一键，不能把期限变化误报成重复或恢复过期记录。
-  const occupied = findScopedByHash(env, hash, input);
-  if (occupied && !sameValidity(occupied, input)) {
+  if ((occupied && !sameValidity(occupied, input)) || (input.validTo != null && (!Number.isFinite(input.validTo) || (!human && input.validTo <= Date.now())))) {
     const o: WriteOutcome = { ok: false, code: "E_VALID", verdict: "rejected", message: "validity differs or is not current" };
-    audit(o, { reason: "validity-mismatch", target: occupied.id });
+    audit(o, { reason: "validity-mismatch", target: occupied?.id });
     return o;
   }
-  if (occupied?.status === "active") {
-    const o: WriteOutcome = { ok: true, deduped: true, id: occupied.id, verdict: "accepted" };
-    audit(o, { reason: "dedupe", target: occupied.id });
+  if (duplicate) {
+    const o: WriteOutcome = { ok: true, deduped: true, id: duplicate.id, verdict: "accepted" };
+    audit(o, { reason: duplicate === occupied ? "dedupe" : "preference-duplicate", target: duplicate.id });
     return o;
   }
-  if (contenders.length && (SPECULATION.test(content) || UNCERTAIN_UPDATE.test(content))) {
+  if ((contenders.length && (speculative || uncertain)) || (!human && (uncertain || (speculative && !input.evidence?.length)))) {
     const o: WriteOutcome = { ok: false, code: "E_VALID", verdict: "rejected", message: "uncertain semantic update" };
     audit(o, { reason: "uncertain-update" });
     return o;
   }
-  const item = !protectedWrite && !input.isSensitive ? preferenceItem(input) : undefined;
-  const compatible = item && contenders.every(e => preferenceItem(e) && sameValidity(e, input));
-  if (compatible) {
-    const existing = contenders.find(e => preferenceItem(e) === item);
-    if (existing) {
-      const result: WriteOutcome = { ok: true, id: existing.id, verdict: "accepted", deduped: true };
-      audit(result, { reason: "preference-duplicate", target: existing.id });
-      return result;
-    }
-  }
   if (occupied && (!contenders.length || compatible) && !protectedWrite) {
     restoreMemory(env, occupied.id, actor);
-    appendUndo(env, { actor, action: "memory.update", target: occupied.id, payload: { before: { status: occupied.status } } });
+    appendUndo(env, { actor, action: "memory.update", target: occupied.id, payload: { before: { status: occupied.status }, after: { status: "active" } } });
     const o: WriteOutcome = { ok: true, deduped: true, id: occupied.id, verdict: "accepted" };
     audit(o, { reason: "dedupe-restore", target: occupied.id });
     return o;
@@ -457,11 +492,9 @@ export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor):
   // ④ 仅单一、未冻结的低风险目标可原位更新。与 undo 同事务，复用 DAO 同步索引。
   if (semKey && contenders.length && !compatible) {
     const old = contenders[0];
-    const frozen = listConflicts(env, "open").some(c => c.contenders.some(item => item.id === old.id));
     const ordinary = !input.isSensitive && (human || actor === "agent") && old.tier !== "core" && input.tier !== "core" &&
       !(old as MemoryEntry & { is_sensitive?: number }).is_sensitive && !DELETE_NATURE.test(old.content);
-    if (ordinary && !protectedWrite && !occupied && contenders.length === 1 && !frozen &&
-        sameValidity(old, input) && singleValueCorrection(old, content)) {
+    if (ordinary && !protectedWrite && !occupied && contenders.length === 1 && trustedTarget(env, old, input) && singleValueCorrection(old, content)) {
       const { content: former, keywords: oldKeywords, evidence, source, validFrom, validTo, importance, tier } = old;
       const before = { content: former, keywords: oldKeywords, evidence, source, validFrom, validTo, importance, tier };
       const after = {
@@ -481,11 +514,12 @@ export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor):
       return result;
     } else {
       const candId = newId();
+      const proposal: CandidateRow = { ...specToCandidate(candId, input, "L2", "semantic-key-conflict"), verdict: "frozen" };
+      const prior = repeatProposal(env, proposal);
+      const open = prior && listConflicts(env, "open").find(c => c.contenders.some(t => t.id === prior.id));
+      if (open) return { ok: false, code: "E_CONFLICT", conflictId: open.id, verdict: "frozen", message: "semantic key conflict frozen" };
       const conflictId = newId();
-      insertCandidate(env, {
-        ...specToCandidate(candId, input, "L2", "semantic-key-conflict"),
-        verdict: "frozen",
-      });
+      insertCandidate(env, proposal);
       const conflict: ConflictRow = {
         id: conflictId,
         semanticKey: semKey,
@@ -495,6 +529,7 @@ export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor):
             level: c.level,
             content: c.content,
             createdAt: c.createdAt,
+            updatedAt: c.updatedAt, project: c.project, section: c.section, validTo: c.validTo,
           })),
           { id: candId, level: input.level, content, createdAt: Date.now() },
         ],
@@ -518,61 +553,22 @@ export function writeMemorySync(env: WeaveEnv, input: WriteInput, actor: Actor):
   }
 
   // ⑤ 风险分级
-  const speculation = (input.evidence ?? []).length === 0 && SPECULATION.test(content);
-
-  if (speculation && !human) {
-    const o: WriteOutcome = {
-      ok: false,
-      code: "E_VALID",
-      verdict: "rejected",
-      message: "L3 rejected: speculation without evidence",
-    };
-    audit(o, { reason: "L3" });
-    return o;
-  }
-
   // 附录 A governance.requireConfirmFor：缺省 rules/soul/delete 三类需二次确认
   const needConfirm =
     !!occupied ||
     (strictMode && !human) ||
     confirmCats.has(input.level) ||
     (confirmCats.has("delete") && deleteNature);
-  if (needConfirm) {
-    const candId = newId();
-    insertCandidate(
-      env,
-      specToCandidate(
-        candId,
-        { ...input, content, keywords },
-        "L2",
-        strictMode && !human
-          ? "strict-mode-need-human"
-          : dangerousLevel
-            ? "level-need-confirm"
-            : "delete-nature",
-      ),
-    );
-    const o: WriteOutcome = {
-      ok: true,
-      id: candId,
-      verdict: "pending",
-      message: "routed to candidates for human confirm",
-    };
-    audit(o, { reason: "L2", target: candId });
-    return o;
-  }
-
-  // 附录 A governance.autoAcceptLowRisk=false：AI 低风险写入也进候选（缺省 true = 直接入库）
-  if (!human && input.autoAccept === false) {
-    const candId = newId();
-    insertCandidate(env, specToCandidate(candId, { ...input, content, keywords }, "L2", "auto-accept-off"));
-    const o: WriteOutcome = {
-      ok: true,
-      id: candId,
-      verdict: "pending",
-      message: "autoAcceptLowRisk off: routed to candidates",
-    };
-    audit(o, { reason: "L2", target: candId });
+  if (needConfirm || (!human && input.autoAccept === false)) {
+    const reason = !needConfirm ? "auto-accept-off" : strictMode && !human ? "strict-mode-need-human"
+      : dangerousLevel || confirmCats.has(input.level) ? "level-need-confirm" : "delete-nature";
+    const proposal = specToCandidate(newId(), { ...input, keywords }, "L2", reason);
+    const prior = repeatProposal(env, proposal);
+    if (prior) return { ok: true, id: prior.id, verdict: "pending", deduped: true };
+    insertCandidate(env, proposal);
+    const o: WriteOutcome = { ok: true, id: proposal.id, verdict: "pending",
+      message: needConfirm ? "routed to candidates for human confirm" : "autoAcceptLowRisk off: routed to candidates" };
+    audit(o, { reason: "L2", target: proposal.id });
     return o;
   }
 

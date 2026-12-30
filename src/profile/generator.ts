@@ -7,7 +7,8 @@ import type { WeaveEnv } from "../store/db";
 import type { Level, MemoryEntry } from "../core/types";
 import type { UserProfile, ProfileItem, ProfileConfig, ProfileSource, ProfileBasis, ProfileCategory } from "./types";
 import { DEFAULT_PROFILE_CONFIG } from "./types";
-import { listConflicts } from "../store/dao";
+import { sourceRef, eligible, currentSources, conflictSet } from "../store/derived";
+import { listMemory, listConflicts } from "../store/dao";
 
 /**
  * 从记忆层获取画像相关的记忆
@@ -15,55 +16,9 @@ import { listConflicts } from "../store/dao";
 const PROFILE_LEVELS: Level[] = ['user', 'soul', 'fact', 'project'];
 
 function getProfileMemories(env: WeaveEnv, frozen: Set<string>): MemoryEntry[] {
-  const memories: MemoryEntry[] = [];
-  // 画像会随 S2 注入：open 冲突双方与已标记敏感的记忆都不能进画像，
-  // 否则绕过「冲突双方便都不注入」与敏感撤出边界
-  const frozenIds = [...frozen];
-  const notFrozen = frozenIds.length > 0 ? " AND id NOT IN (" + frozenIds.map(() => "?").join(",") + ")" : "";
-
-  for (const level of PROFILE_LEVELS) {
-    const sql = `
-      SELECT * FROM ${level}
-      WHERE status != 'archived' AND is_sensitive != 1${notFrozen}
-      ORDER BY importance DESC, updated_at DESC
-    `;
-
-    const rows = env.db.prepare(sql).all(...frozenIds) as any[];
-    for (const row of rows) {
-      memories.push({
-        id: row.id,
-        level: level,
-        project: row.project,
-        section: row.section,
-        content: row.content,
-        keywords: JSON.parse(row.keywords || '[]'),
-        importance: row.importance,
-        status: row.status,
-        semanticKey: row.semantic_key,
-        confidence: row.confidence,
-        validFrom: row.valid_from,
-        validTo: row.valid_to,
-        evidence: JSON.parse(row.evidence || '[]'),
-        hash: row.hash,
-        source: row.source,
-        accessCount: row.access_count,
-        boost: row.boost,
-        valence: row.valence,
-        arousal: row.arousal,
-        flash: row.flash === 1,
-        dueAt: row.due_at,
-        promiseState: row.promise_state,
-        promiseLabel: row.promise_label,
-        calendarAnchor: row.calendar_anchor ? JSON.parse(row.calendar_anchor) : null,
-        searchTerms: row.search_terms ? JSON.parse(row.search_terms) : null,
-        tier: row.tier,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      });
-    }
-  }
-  
-  return memories;
+  return PROFILE_LEVELS.flatMap(level => listMemory(env, { level, status: 'active' })
+    .filter(e => eligible(e) && !frozen.has(e.id))
+    .sort((a, b) => b.importance - a.importance || b.updatedAt - a.updatedAt));
 }
 
 /**
@@ -267,8 +222,17 @@ function buildBasis(
   };
 }
 
-function emptyBasis(now: number, config: ProfileConfig): ProfileBasis {
-  return buildBasis([], 0, { sensitive: 0, lowConfidence: 0, expired: 0 }, now, config);
+function hasOverrides(env: WeaveEnv): boolean {
+  return !env.readonly || !!env.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='profile_overrides'").get();
+}
+
+function markProfileUpdated(env: WeaveEnv): void {
+  env.db.prepare("INSERT OR REPLACE INTO profile_overrides VALUES ('updatedAt', ?)").run(String(Date.now()));
+}
+
+export function exclusions(env: WeaveEnv): Set<string> {
+  if (!hasOverrides(env)) return new Set();
+  return new Set(env.db.prepare("SELECT key FROM profile_overrides WHERE key NOT IN ('description', 'updatedAt')").all().map(row => String(row.key)));
 }
 
 /**
@@ -278,20 +242,7 @@ export function generateUserProfile(
   env: WeaveEnv,
   config: ProfileConfig = DEFAULT_PROFILE_CONFIG
 ): UserProfile {
-  if (!config.enabled) {
-    const now = Date.now();
-    return {
-      summary: '画像功能未启用',
-      preferences: [],
-      communicationStyle: [],
-      goals: [],
-      boundaries: [],
-      relationship: [],
-      generatedAt: now,
-      baseMemoryCount: 0,
-      basis: emptyBasis(now, config),
-    };
-  }
+  const hidden = exclusions(env);
   
   const frozen = new Set<string>();
   for (const c of listConflicts(env, "open")) {
@@ -321,18 +272,20 @@ export function generateUserProfile(
     const { category, rule } = inferCategoryWithRule(memory);
     
     // 计算过期时间（仅 inferred）
-    let expiresAt: number | undefined;
+    let expiresAt = memory.validTo ?? undefined;
     if (source === 'inferred') {
       const expiryMs = config.inferredExpiryDays * 24 * 60 * 60 * 1000;
-      expiresAt = memory.updatedAt + expiryMs;
+      expiresAt = Math.min(expiresAt ?? Infinity, memory.updatedAt + expiryMs);
       
       // 跳过已过期的推断
-      if (expiresAt < now) {
+      if (expiresAt <= now) {
         excluded.expired += 1;
         continue;
       }
     }
     
+    const sourceVersion = sourceRef(env, memory).version;
+    if (hidden.has(sourceVersion)) continue;
     items.push({
       category,
       content: memory.content,
@@ -343,6 +296,8 @@ export function generateUserProfile(
       expiresAt,
       trace: {
         level: memory.level,
+        project: memory.project,
+        sourceVersion,
         categoryRule: rule,
         importance: memory.importance,
         accessCount: memory.accessCount,
@@ -362,27 +317,82 @@ export function generateUserProfile(
   const boundaries = items.filter(i => i.category === 'boundary');
   const relationship = items.filter(i => i.category === 'relationship');
   
-  return {
+  // 画像按需派生，读取本身不是一次更新。空库无更新时间。
+  const edit = hasOverrides(env) && env.db.prepare("SELECT value FROM profile_overrides WHERE key='updatedAt'").get();
+  const generatedAt = items.reduce((latest, item) => Math.max(latest, item.lastConfirmedAt ?? 0), Number(edit && edit.value) || 0);
+  const profile: UserProfile = {
     summary: generateSummary(items),
     preferences,
     communicationStyle,
     goals,
     boundaries,
     relationship,
-    generatedAt: now,
+    generatedAt,
     baseMemoryCount: memories.length,
-    basis: buildBasis(items, memories.length, excluded, now, config),
+    basis: buildBasis(items, memories.length, excluded, generatedAt, config),
   };
+  origins.set(profile, env);
+  return profile;
+}
+
+/** 仅画像管理 RPC 读取手写描述，避免进入自动注入和工具。 */
+export function profileForDisplay(env: WeaveEnv, config?: ProfileConfig): UserProfile {
+  const profile = generateUserProfile(env, config);
+  const row = hasOverrides(env) && env.db.prepare("SELECT value FROM profile_overrides WHERE key='description'").get();
+  if (row) profile.customDescription = String(row.value);
+  profile.lastUpdatedAt = profile.generatedAt;
+  return profile;
+}
+
+export function saveDescription(env: WeaveEnv, description: string) {
+  return env.withWrite(() => {
+    if (description.trim()) env.db.prepare("INSERT OR REPLACE INTO profile_overrides VALUES ('description', ?)").run(description);
+    else env.db.exec("DELETE FROM profile_overrides WHERE key='description'");
+    markProfileUpdated(env);
+    return { ok: true };
+  });
+}
+
+export function regenerateProfile(env: WeaveEnv, config?: ProfileConfig) {
+  return env.withWrite(() => {
+    env.db.exec("DELETE FROM profile_overrides WHERE key <> 'description'");
+    markProfileUpdated(env);
+    return { ok: true, enabled: true, profile: profileForDisplay(env, config) };
+  });
+}
+
+/** 无 target 表示清空；旧客户端仅在当前来源唯一时允许移除。 */
+export function excludeProfileItems(env: WeaveEnv, config?: ProfileConfig, target?: { category: string; content: string; sourceVersion?: string }) {
+  return env.withWrite(() => {
+    const p = generateUserProfile(env, config);
+    const items = [...p.preferences, ...p.communicationStyle, ...p.goals, ...p.boundaries, ...p.relationship];
+    const matches = target ? items.filter(i => i.category === target.category && i.content === target.content &&
+      (target.sourceVersion === undefined || i.trace?.sourceVersion === target.sourceVersion)) : items;
+    if (target && matches.length !== 1) return { ok: false, code: 'E_VALID', message: 'Missing or ambiguous profile source. Refresh and retry.' };
+    const insert = env.db.prepare("INSERT OR IGNORE INTO profile_overrides VALUES (?, '')");
+    for (const item of matches) insert.run(item.trace!.sourceVersion!);
+    if (!target) env.db.exec("DELETE FROM profile_overrides WHERE key='description'");
+    markProfileUpdated(env);
+    return { ok: true, excluded: matches.length };
+  });
 }
 
 /**
  * 清理过期的推断项
  */
-export function pruneExpiredInferences(profile: UserProfile): UserProfile {
+const origins = new WeakMap<UserProfile, WeaveEnv>();
+export function pruneExpiredInferences(profile: UserProfile, env = origins.get(profile)): UserProfile {
   const now = Date.now();
   
-  const pruneCategory = (items: ProfileItem[]) =>
-    items.filter(item => !item.expiresAt || item.expiresAt > now);
+  const hidden = env && exclusions(env);
+  const frozen = env && conflictSet(env);
+  const pruneCategory = (items: ProfileItem[]) => items.filter(item => {
+    if (item.expiresAt != null && item.expiresAt <= now) return false;
+    const version = item.trace?.sourceVersion;
+    if (version && hidden?.has(version)) return false;
+    if (!env) return !version; // detached snapshots cannot establish freshness
+    return !!version && currentSources(env, item.evidenceIds.map(id => ({ id, status: 'active', version })), frozen);
+  });
   
   const next: UserProfile = {
     ...profile,
@@ -393,14 +403,17 @@ export function pruneExpiredInferences(profile: UserProfile): UserProfile {
     relationship: pruneCategory(profile.relationship),
   };
   // 依据快照跟着裁剪后的条目一起更新，避免「used 比实际条目多」
-  if (profile.basis) {
-    const items = [
+  if (env) origins.set(next, env);
+  const items = [
       ...next.preferences,
       ...next.communicationStyle,
       ...next.goals,
       ...next.boundaries,
       ...next.relationship,
-    ];
+  ];
+  if (env || items.length !== profile.preferences.length + profile.communicationStyle.length + profile.goals.length + profile.boundaries.length + profile.relationship.length)
+    next.summary = generateSummary(items.sort((a,b) => b.confidence - a.confidence));
+  if (profile.basis) {
     const byCategory: Record<ProfileCategory, number> = {
       preference: 0,
       communication: 0,

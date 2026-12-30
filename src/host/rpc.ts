@@ -9,6 +9,7 @@ import { sanitizeIntentRules } from "../core/intent";
 import { sanitizeCustomPatterns, sanitizeDisabledBuiltins } from "../core/sensitive";
 import { normalizeDecayFloor, parseHalfLifeValue } from "../core/score";
 import { defaultConfig, type WeaveService } from "./service";
+import { updatesFor } from "./update";
 import { pickDirectory } from "./pick-dir";
 import {
   installLocalModel,
@@ -21,7 +22,7 @@ import {
   transformersAvailable,
 } from "../store/local-model";
 // 画像生成
-import { generateUserProfile, DEFAULT_PROFILE_CONFIG } from "../profile";
+import { excludeProfileItems, profileForDisplay, regenerateProfile, saveDescription } from "../profile/generator";
 
 export interface RpcParamSpec {
   type: string;
@@ -83,8 +84,10 @@ function obj(v: unknown): Record<string, unknown> {
 
 // settings/get 与 defaults 对 agent 可读：凭据只报有无、绝不回显（与 status 接口同一不变量）
 function redactConfigSecrets(config: WeaveService["config"]): WeaveService["config"] {
-  if (!config.embedding?.apiKey) return config;
-  return { ...config, embedding: { ...config.embedding, apiKey: "" } };
+  const safe = { ...config };
+  if (config.embedding?.apiKey) safe.embedding = { ...config.embedding, apiKey: "" };
+  if (config.backup?.encryptionKey) safe.backup = { ...config.backup, encryptionKey: "" };
+  return safe;
 }
 
 function mergeSettings(current: unknown, patch: unknown): unknown {
@@ -152,6 +155,8 @@ export function clampSettingsPatch(patch: Record<string, unknown>): void {
   };
   dropKey(patch.log, "dir");
   dropKey(patch.mirror, "dir");
+  boolAt(patch.quote, "enabled");
+  clampAt(patch.quote, "indexDays", 1, 3650);
   dropKey(patch.quote, "sessionsDir");
   dropKey(recall, "synonymsFile");
   const intent = sub(recall, "intent");
@@ -189,7 +194,7 @@ export function clampSettingsPatch(patch: Record<string, unknown>): void {
   clampAt(st, "maxTermChars", 2, 32);
   clampAt(st, "routeWeight", 0, 2, false);
   clampAt(st, "routeTop", 1, 20);
-  clampAt(st, "backfillPerDream", 0, 100);
+  clampAt(st, "backfillPerDream", 0, 20);
   const ds = (patch as Record<string, unknown>).distill;
   boolAt(ds, "enabled");
   clampAt(ds, "groupMin", 2, 8);
@@ -344,11 +349,68 @@ async function selfcheck(s: WeaveService): Promise<{ ok: boolean; checks: Selfch
 
 export const RPC_METHODS: RpcMethod[] = [
   {
+    ns: "badge", method: "activity", humanOnly: true,
+    parameters: { type: "object", properties: { revision: { type: "number" }, sessionId: { type: "string" } } },
+    handler: (s, args) => s.activity.wait(args.revision, str(args.sessionId).trim()),
+  },
+  {
+    ns: "badge", method: "counts", humanOnly: true,
+    parameters: { type: "object", properties: { sessionId: { type: "string" } } },
+    handler: (s, args) => {
+      const sid = str(args.sessionId).trim();
+      const last = sid ? s.injectState(sid) : undefined;
+      const skipped = s.skippedInjection(sid);
+      return { ok: true, conflictsOpen: s.listConflicts("open").length,
+        candidatesPending: s.listCandidates("pending").length, undo: s.undoList().filter(u => !u.undone).length,
+        chars: skipped ? 0 : last?.injectChars ?? s.badgeChars(sid), items: skipped ? 0 : last?.injectItems,
+        turn: sid ? s.currentTurn(sid) ?? last?.injectTurn : undefined,
+        injectionTurn: last?.injectTurn, injectionAt: last?.injectAt,
+        recentWriteItems: sid ? s.recentWriteItems(sid) : undefined,
+        injected: skipped ? false : last?.injected, injectMs: skipped ? undefined : last?.injectMs,
+        recallMs: skipped ? undefined : last?.recallMs };
+    },
+  },
+  {
+    ns: "update", method: "check", humanOnly: true,
+    parameters: { type: "object", properties: {} },
+    handler: (s) => updatesFor(s).check(),
+  },
+  {
+    ns: "update", method: "status", humanOnly: true,
+    parameters: { type: "object", properties: {} },
+    handler: (s) => updatesFor(s).status(),
+  },
+  {
+    ns: "update", method: "settings", humanOnly: true,
+    parameters: { type: "object", properties: { source: { type: "string", enum: ["auto", "GitHub", "CNB"] }, auto: { type: "boolean" } }, required: ["source", "auto"] },
+    handler: (s, a) => updatesFor(s).settings(a.source, a.auto),
+  },
+  {
+    ns: "update", method: "cancel", humanOnly: true,
+    parameters: { type: "object", properties: {} },
+    handler: (s) => updatesFor(s).cancel(),
+  },
+  {
+    ns: "update", method: "install", humanOnly: true,
+    parameters: { type: "object", properties: { id: { type: "string" }, profile: { type: "string" }, confirm: { type: "string" } }, required: ["id", "profile", "confirm"] },
+    handler: (s, a) => updatesFor(s).install(str(a.id), str(a.profile), str(a.confirm)),
+  },
+  {
     ns: "status",
     method: "get",
     humanOnly: false,
     parameters: { type: "object", properties: {} },
-    handler: (s) => s.status(),
+    handler: (s) => {
+      const status = s.status();
+      // 只补来源标记，不透传含密钥的配置，也不把历史配置推断为手动授权。
+      const source = s.config.embedding?.source;
+      return {
+        ...status,
+        embeddingSettings: status.embeddingSettings
+          ? { ...status.embeddingSettings, source: source ?? null }
+          : status.embeddingSettings,
+      };
+    },
   },
   {
     ns: "status",
@@ -378,6 +440,20 @@ export const RPC_METHODS: RpcMethod[] = [
     humanOnly: false,
     parameters: { type: "object", properties: {} },
     handler: (s) => s.backgroundLeaseStatus(),
+  },
+  {
+    ns: "quote",
+    method: "sync",
+    humanOnly: true,
+    parameters: { type: "object", properties: {} },
+    handler: async (s) => {
+      try {
+        const report = await s.refreshQuoteIndex();
+        return { ok: report.available && !report.reason, ...report };
+      } catch {
+        return { ok: false, reason: "failed" };
+      }
+    },
   },
   {
     ns: "exclusion",
@@ -710,8 +786,15 @@ export const RPC_METHODS: RpcMethod[] = [
       if (actor !== "human" && (entry.level === "rules" || entry.level === "soul")) {
         return { ok: false, code: "E_PERM", message: "rules/soul status changes require human confirmation" };
       }
-      await s.restore(id, actor);
-      return { ok: true, id };
+      try {
+        await s.restore(id, actor);
+        return { ok: true, id };
+      } catch (error) {
+        if (error instanceof Error && "code" in error && (error.code === "E_CONFLICT" || error.code === "E_DUP")) {
+          return { ok: false, code: error.code, message: error.message };
+        }
+        throw error;
+      }
     },
   },
   {
@@ -771,7 +854,15 @@ export const RPC_METHODS: RpcMethod[] = [
     method: "ledger",
     humanOnly: false,
     parameters: { type: "object", properties: { sessionId: { type: "string" } }, required: ["sessionId"] },
-    handler: (s, a) => ({ rows: s.ledger(str(a.sessionId)) }),
+    handler: (s, a) => {
+      const sid = str(a.sessionId).trim();
+      const rows = s.ledger(sid);
+      // 账本按 ts、id 倒序。普通轮从人格段开始，历史问答只写一条召回；
+      // 不能按毫秒或轮号分组，也不能跨轮补齐缺段。
+      const end = rows.findIndex(r => r.segment === "s1-persona" ||
+        (r.segment === "s3-recall" && r.detail?.startsWith('{"history":')));
+      return { rows, latestCount: end + 1, state: s.injectState(sid), skipped: s.skippedInjection(sid), turn: s.currentTurn(sid) };
+    },
   },
   {
     ns: "inject",
@@ -801,7 +892,10 @@ export const RPC_METHODS: RpcMethod[] = [
     method: "state",
     humanOnly: false,
     parameters: { type: "object", properties: { sessionId: { type: "string" } }, required: ["sessionId"] },
-    handler: (s, a) => ({ state: s.injectState(str(a.sessionId)) }),
+    handler: (s, a) => {
+      const sid = str(a.sessionId).trim();
+      return { state: s.injectState(sid), skipped: s.skippedInjection(sid), turn: s.currentTurn(sid) };
+    },
   },
   {
     ns: "audit",
@@ -938,15 +1032,18 @@ export const RPC_METHODS: RpcMethod[] = [
         createSafetyBackup?: boolean; 
         decryptionKey?: string 
       };
+      if (!Number.isSafeInteger(backupId) || backupId <= 0) {
+        return { ok: false, code: "E_VALID", message: "A positive backupId is required" };
+      }
       try {
         const result = await s.restoreBackupEnhanced(backupId, {
           verifyIntegrity,
           createSafetyBackup,
           decryptionKey: decryptionKey ? str(decryptionKey) : undefined,
         });
-        return result;
+        return result.ok ? result : { ...result, code: "E_BACKUP", message: result.error || "Backup restore failed" };
       } catch (e) {
-        return { ok: false, error: String(e) };
+        return { ok: false, code: "E_BACKUP", error: String(e), message: String(e) };
       }
     },
   },
@@ -1039,7 +1136,34 @@ export const RPC_METHODS: RpcMethod[] = [
     parameters: { type: "object", properties: { patch: { type: "object" } }, required: ["patch"] },
     handler: (s, a) => {
       const patch = obj(a.patch);
+      // 预算与检索上限须整批通过校验，避免只更新双重限额中的一项。
+      const limits: Record<string, Record<string, number>> = {
+        budget: { snapshotMaxChars: 12000, deltaMaxChars: 4000, recallMaxChars: 3000, recallMaxItems: 50, totalWarnChars: 1000000 },
+        memory: { hitTopK: 50 },
+      };
+      for (const [section, fields] of Object.entries(limits)) {
+        if (!(section in patch)) continue;
+        const values = patch[section];
+        if (!values || typeof values !== "object" || Array.isArray(values)) return { ok: false, code: "E_VALID", message: section + ": expected object" };
+        for (const [key, value] of Object.entries(values)) {
+          if (section === "budget" && key === "personaWarnOnly" && typeof value === "boolean") continue;
+          const max = fields[key];
+          if (typeof max !== "number" || typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) {
+            return { ok: false, code: "E_VALID", message: section + "." + key + (typeof max === "number" ? `: 1–${max}` : ": invalid setting") };
+          }
+        }
+      }
       delete patch.dataDir; // 库目录只能走 data/relocate
+      if ('profile' in patch) {
+        const profile = { ...obj(Array.isArray(patch.profile) ? undefined : patch.profile) };
+        delete profile.customDescription;
+        if (profile.enabled === false) profile.injectToS2 = false;
+        if (typeof profile.injectToS2 !== 'boolean') delete profile.injectToS2;
+        // 显式设置注入时也覆盖旧文件中的 enabled:false，避免重启回退。
+        if ('injectToS2' in profile) profile.enabled = true;
+        else delete profile.enabled;
+        patch.profile = profile;
+      }
       // 敏感规则：去坏正则/去重/限量；锁定的凭据规则不允许被关闭
       const gov = patch.governance;
       if (gov && typeof gov === "object" && !Array.isArray(gov)) {
@@ -1047,7 +1171,15 @@ export const RPC_METHODS: RpcMethod[] = [
         if ("sensitivePatterns" in g) g.sensitivePatterns = sanitizeCustomPatterns(g.sensitivePatterns);
         if ("disabledSensitive" in g) g.disabledSensitive = sanitizeDisabledBuiltins(g.disabledSensitive);
       }
+      const calendar = obj(patch.calendar);
+      const hasZone = 'timeZone' in calendar;
+      if (hasZone && typeof calendar.timeZone !== 'string') return { ok: false, code: 'E_VALID', message: 'Invalid time zone' };
       clampSettingsPatch(patch);
+      if (hasZone && !('timeZone' in calendar)) {
+        return { ok: false, code: 'E_VALID', message: s.config.promptLang === 'en'
+          ? 'Invalid time zone. Use an IANA name such as Asia/Shanghai, or leave it blank.'
+          : '时区无效，请填写 Asia/Shanghai 等 IANA 时区名称，或留空。' };
+      }
       s.config = mergeSettings(s.config, patch) as WeaveService["config"];
       // 多人格开关当轮生效（旧实现要重启才建管理器）
       if (patch.multiPersona && typeof patch.multiPersona === "object") {
@@ -1062,7 +1194,7 @@ export const RPC_METHODS: RpcMethod[] = [
         }
       }
       const persisted = s.persistSettings(patch);
-      return { ok: true, config: s.config, persisted };
+      return { ok: true, config: redactConfigSecrets(s.config), persisted };
     },
   },
   {
@@ -1172,10 +1304,15 @@ export const RPC_METHODS: RpcMethod[] = [
     humanOnly: true,
     parameters: {
       type: "object",
-      properties: { dir: { type: "string" }, mode: { type: "string" } },
-      required: ["dir"],
+      properties: { dir: { type: "string" }, mode: { type: "string" }, confirm: { type: "string" }, current: { type: "string" } },
+      required: ["dir", "confirm", "current"],
     },
-    handler: (s, a, actor) => s.relocate(str(a.dir), a.mode === "use" ? "use" : "copy", actor),
+    handler: (s, a, actor) => {
+      if (a.confirm !== "NO_SYNC" || a.current !== s.env.dataDir) {
+        return { ok: false, code: "E_CONFIRM", message: `请刷新并确认：重启前仍写入 ${s.env.dataDir}，后续写入不会同步到新位置。` };
+      }
+      return s.relocate(str(a.dir), a.mode === "use" ? "use" : "copy", actor);
+    },
   },
   {
     ns: "fs",
@@ -1191,6 +1328,60 @@ export const RPC_METHODS: RpcMethod[] = [
     humanOnly: false,
     parameters: { type: "object", properties: {} },
     handler: (s) => ({ ok: true, payload: s.exportAll() }),
+  },
+  {
+    ns: "data",
+    method: "historyStatus",
+    humanOnly: true,
+    parameters: { type: "object", properties: {} },
+    handler: async (s) => ({ ok: true, ...(await import("../store/history")).historyStatus(s.env) }),
+  },
+  {
+    ns: "data",
+    method: "disableHistory",
+    humanOnly: true,
+    parameters: { type: "object", properties: { confirm: { type: "string" } }, required: ["confirm"] },
+    handler: async (s, a, actor) => {
+      if (actor !== "human" || a.confirm !== "DISABLE_HISTORY") return { ok: false, code: "E_VALID", message: "confirm=DISABLE_HISTORY required" };
+      if (s.env.readonly) return { ok: false, code: "E_READONLY", message: "Database is read-only" };
+      try {
+        const { disableHistory, historyStatus } = await import("../store/history");
+        return await s.env.withWrite(() => {
+          disableHistory(s.env);
+          return { ok: true, ...historyStatus(s.env) };
+        });
+      } catch (error) {
+        return { ok: false, code: "E_HISTORY", message: String(error) };
+      }
+    },
+  },
+  {
+    ns: "data",
+    method: "enableHistory",
+    humanOnly: true,
+    parameters: { type: "object", properties: { confirm: { type: "string" } }, required: ["confirm"] },
+    handler: async (s, a, actor) => {
+      if (actor !== "human" || a.confirm !== "ENABLE_HISTORY") return { ok: false, code: "E_VALID", message: "confirm=ENABLE_HISTORY required" };
+      if (s.env.readonly) return { ok: false, code: "E_READONLY", message: "Database is read-only" };
+      try {
+        const { enableHistory } = await import("../store/history");
+        await s.env.withWrite(() => enableHistory(s.env));
+        return { ok: true, enabled: true };
+      } catch (error) {
+        return { ok: false, code: "E_HISTORY", message: String(error) };
+      }
+    },
+  },
+  {
+    ns: "data",
+    method: "exportHistory",
+    humanOnly: true,
+    parameters: { type: "object", properties: { confirm: { type: "string" } }, required: ["confirm"] },
+    handler: (s, a) => {
+      if (a.confirm !== "EXPORT_HISTORY") return { ok: false, code: "E_VALID", message: "confirm=EXPORT_HISTORY required" };
+      const payload = s.exportHistory();
+      return payload ? { ok: true, payload } : { ok: false, code: "E_HISTORY_DISABLED", message: "history is not enabled" };
+    },
   },
   {
     ns: "undo",
@@ -1226,33 +1417,14 @@ export const RPC_METHODS: RpcMethod[] = [
     method: "get",
     humanOnly: false,
     parameters: { type: "object", properties: {} },
-    handler: (s) => {
-      const config = s.config.profile ?? DEFAULT_PROFILE_CONFIG;
-      if (!config.enabled) {
-        return { ok: true, enabled: false };
-      }
-      const profile = generateUserProfile(s.env, config);
-      // 添加用户自定义描述
-      if ((config as any).customDescription) {
-        profile.customDescription = (config as any).customDescription;
-      }
-      profile.lastUpdatedAt = Date.now();
-      return { ok: true, enabled: true, profile };
-    },
+    handler: (s) => ({ ok: true, enabled: true, profile: profileForDisplay(s.env, s.config.profile) }),
   },
   {
     ns: "profile",
     method: "regenerate",
     humanOnly: true,
     parameters: { type: "object", properties: {} },
-    handler: (s) => {
-      const config = s.config.profile ?? DEFAULT_PROFILE_CONFIG;
-      if (!config.enabled) {
-        return { ok: false, code: "E_VALID", message: "Profile not enabled" };
-      }
-      const profile = generateUserProfile(s.env, config);
-      return { ok: true, profile };
-    },
+    handler: (s) => regenerateProfile(s.env, s.config.profile),
   },
   {
     ns: "profile",
@@ -1262,14 +1434,15 @@ export const RPC_METHODS: RpcMethod[] = [
       type: "object", 
       properties: { 
         category: { type: "string" },
-        content: { type: "string" }
-      }, 
-      required: ["category", "content"] 
+        content: { type: "string" },
+        sourceVersion: { type: "string" },
+      },
+      required: ["category", "content"]
     },
-    handler: () => {
-      // 注意：画像是派生视图，删除某项需要修改源记忆或加入过滤规则
-      // 这里简化实现，实际应该标记为"用户不想看到"
-      return { ok: true, message: "Profile items are derived views. To remove, archive or modify the source memories." };
+    handler: (s, { category, content, sourceVersion }) => {
+      if (typeof category !== 'string' || typeof content !== 'string' ||
+          (sourceVersion !== undefined && typeof sourceVersion !== 'string')) return { ok: false, code: 'E_VALID', message: 'Invalid profile item' };
+      return excludeProfileItems(s.env, s.config.profile, { category, content, sourceVersion });
     },
   },
   {
@@ -1277,10 +1450,7 @@ export const RPC_METHODS: RpcMethod[] = [
     method: "clearAll",
     humanOnly: true,
     parameters: { type: "object", properties: {} },
-    handler: () => {
-      // 画像是派生视图，清空意味着禁用功能或清除源记忆
-      return { ok: true, message: "Profile is a derived view. To clear, disable profile.enabled in config or archive source memories." };
-    },
+    handler: (s) => excludeProfileItems(s.env, s.config.profile),
   },
   {
     ns: "profile",
@@ -1291,14 +1461,8 @@ export const RPC_METHODS: RpcMethod[] = [
       properties: { enabled: { type: "boolean" } }, 
       required: ["enabled"] 
     },
-    handler: (s, params, actor) => {
-      const { enabled } = params as { enabled: boolean };
-      // 更新配置
-      s.config.profile = s.config.profile ?? { ...DEFAULT_PROFILE_CONFIG };
-      s.config.profile.enabled = enabled;
-      // 注意：这里只更新内存中的配置，实际持久化需要宿主支持
-      return { ok: true, enabled };
-    },
+    // 旧客户端兼容：不再切换画像，也不改变独立的注入设置。
+    handler: () => ({ ok: true, enabled: true }),
   },
   {
     ns: "profile",
@@ -1309,17 +1473,9 @@ export const RPC_METHODS: RpcMethod[] = [
       properties: { description: { type: "string" } }, 
       required: ["description"] 
     },
-    handler: (s, params, actor) => {
-      const { description } = params as { description: string };
-      // 保存自定义描述到配置或数据库
-      // 这里简单存储到内存配置中
-      if (!s.config.profile) {
-        s.config.profile = { ...DEFAULT_PROFILE_CONFIG };
-      }
-      // 注意：需要扩展配置类型以支持 customDescription
-      (s.config.profile as any).customDescription = description;
-      return { ok: true };
-    },
+    handler: (s, { description }) => typeof description === 'string'
+      ? saveDescription(s.env, description)
+      : { ok: false, code: 'E_VALID', message: 'Invalid description' },
   },
   // 会话 Persona RPC 方法
   {
@@ -1350,11 +1506,9 @@ export const RPC_METHODS: RpcMethod[] = [
     },
     handler: (s, params, actor) => {
       const { sessionId } = params as { sessionId: string };
-      const sessionPersona = s.getSessionPersona(sessionId);
-      if (!sessionPersona) {
-        return { ok: true, found: false };
-      }
-      return { ok: true, found: true, sessionPersona };
+      const result = s.resolveSessionPersona(sessionId);
+      if (!result.sessionPersona) return { ok: true, found: false, expired: result.expired };
+      return { ok: true, found: true, ...result };
     },
   },
   {
@@ -1444,7 +1598,7 @@ export const RPC_METHODS: RpcMethod[] = [
       return {
         ok: true,
         count: memories.length,
-        memories,
+        memories: memories.map(({ id, level, updatedAt }) => ({ id, level, updatedAt })),
       };
     },
   },

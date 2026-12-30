@@ -191,6 +191,26 @@ describe("向量检索卡片", () => {
     expect(node.textContent ?? "").toContain("显式关闭");
   });
 
+  it("HTTP 保存后明确提示密钥不落盘、重启需重新提供", async () => {
+    setRpcCtx({ remote: { memweave: { invoke: async (method: string) => ({
+      ok: true, value: { ok: true, persisted: true, apiKeySessionOnly: method === "embedding/configure" },
+    }) } } });
+    const node = renderWith({
+      vectorBackend: "builtin", vectorRoute: { enabled: true, reason: "ready" },
+      embeddingSettings: { enabled: true, provider: "openai-compatible", baseUrl: "http://localhost/v1", hasApiKey: true },
+    });
+    const key = node.querySelector<HTMLInputElement>('input[type="password"]')!;
+    expect(key.placeholder).toContain("留空沿用本次密钥");
+    expect(node.textContent).toContain("不写入磁盘");
+    key.value = "test-only";
+    Array.from(node.querySelectorAll("button")).find(b => b.textContent === "保存并测试")!.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(key.value).toBe("");
+    const flash = document.getElementById("memweave-flash");
+    expect(flash?.textContent).toContain("已启用语义检索 · API Key 仅本次运行使用，不写入磁盘。重启后需重新提供。");
+    flash?.remove();
+  });
+
   it("已就绪时展示 provider 与模型，开关为开", () => {
     const node = renderWith({
       vectorBackend: "sqlite-vec",
@@ -208,6 +228,12 @@ describe("向量检索卡片", () => {
     // 表单预填保存过的地址与模型
     const inputs = Array.from(node.querySelectorAll<HTMLInputElement>("input"));
     expect(inputs.some((i) => i.value === "http://127.0.0.1:11434/v1")).toBe(true);
+  });
+
+  it("首次安装语义开关默认打开，缺少模型时不能显示就绪", () => {
+    const node = renderWith({ vectorBackend: "builtin", vectorRoute: { enabled: false, reason: "not-configured" } });
+    expect(node.querySelector<HTMLInputElement>("input.mw-switch")?.checked).toBe(true);
+    expect(node.textContent).not.toContain("语义路已就绪");
   });
 
   it("用户主动关闭时说明为什么不用语义路，并给出重新开启的入口", () => {

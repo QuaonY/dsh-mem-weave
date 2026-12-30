@@ -8,6 +8,7 @@
  * 与 gold 无关，使 nDCG 低于同数据纯 BM25。
  */
 
+import { DEFAULT_INTENT } from "./intent";
 import { tokenize, normalizeAliases } from "./tokenize";
 import { LEVEL_ORDER, type Level, type MemoryEntry } from "./types";
 
@@ -249,7 +250,7 @@ export function finalizeRanking(
     if (rumCfg.enabled) explain += `; rum=${rum.toFixed(2)}`;
     const hitIntent = factors.intent?.get(entry.level);
     if (hitIntent && hitIntent.length > 0) {
-      const k = factors.intentFactor ?? 1.35;
+      const k = factors.intentFactor ?? DEFAULT_INTENT.factor;
       score *= k;
       explain += `; intent=${hitIntent.join("+")}×${k.toFixed(2)}`;
     }

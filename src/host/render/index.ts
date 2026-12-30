@@ -20,7 +20,10 @@ import {
   promiseLine,
   surfacePromises,
 } from "../../core/promise";
-import { recallDetail } from "../recall";
+import { renderHash } from "../../core/hash";
+import { temporalEvidence } from "../recall/history";
+import { recallDetail, recallDiagnostics, withQuestion, type RecallDiagnostics } from "../recall";
+import { classifyQuestion, exclusion, matchesQuestion, unknownAnswer, type QuestionContext } from "../identity";
 import type {
   DeltaChange,
   Level,
@@ -72,6 +75,28 @@ export interface RenderHost {
 
 /** 会话级进程内状态：约定小节是否注入过、本会话写过的/查过的（重放） */
 export class SessionRenderState {
+  private turns = new Map<string, number>();
+
+  beginTurn(sessionId: string, hostTurn?: number, step = 1): number {
+    // 宿主轮号不做基数转换。缺失时仅首步推进，重放或工具续步沿用本轮。
+    const previous = this.turns.get(sessionId);
+    const n = typeof hostTurn === "number" && Number.isSafeInteger(hostTurn) && hostTurn >= 0
+      ? hostTurn : previous === undefined ? 1 : step === 1 ? previous + 1 : previous;
+    this.turns.delete(sessionId);
+    this.turns.set(sessionId, n);
+    if (this.turns.size > 500) {
+      const oldest = this.turns.keys().next().value!;
+      this.turns.delete(oldest);
+      this.promiseShown.delete(oldest);
+      this.sessionWrites.delete(oldest);
+      this.sessionProjects.delete(oldest);
+    }
+    return n;
+  }
+
+  currentTurn(sessionId: string): number | undefined {
+    return this.turns.get(sessionId);
+  }
   private promiseShown = new Map<string, string>();
   private sessionWrites = new Map<string, string[]>();
   private sessionProjects = new Map<string, string[]>();
@@ -92,6 +117,11 @@ export class SessionRenderState {
     return lines;
   }
 
+  /** 仅统计进程内重放缓存的不同条目（最多 20），不是累计写入次数。 */
+  recentWriteItems(sessionId: string): number {
+    return this.sessionWrites.get(sessionId)?.length ?? 0;
+  }
+
   noteWrite(sessionId: string, id: string): void {
     const list = (this.sessionWrites.get(sessionId) ?? []).filter((x) => x !== id);
     list.push(id);
@@ -107,18 +137,30 @@ export class SessionRenderState {
 
   /** 重放附加块：受 S2 预算约束（snapshotMaxChars 的一半） */
   replayBlock(host: RenderHost, sessionId: string, project?: string): string {
+    return this.replayStats(host, sessionId, project).text;
+  }
+
+  replayStats(host: RenderHost, sessionId: string, project?: string) {
     const en = host.config.promptLang === "en";
     const max = Math.max(200, Math.floor((host.config.budget.snapshotMaxChars ?? 2000) / 2));
     const lines: string[] = [];
+    const frozen = openConflictIds(host.env);
     const rawWrites = (this.sessionWrites.get(sessionId) ?? [])
       .map((id) => host.getMemory(id))
-      .filter((e): e is MemoryEntry => !!e && e.status === "active" && inProject(e, project));
+      .filter((e): e is MemoryEntry => !!e && e.status === "active" && !frozen.has(e.id) && inProject(e, project));
     // 重放块同样按隐私策略脱敏（不能因为绕过 recall 就漏掉）
     const writes = host.redactForInject ? host.redactForInject(rawWrites) : rawWrites;
+    const contentStarts: number[] = [];
     if (writes.length > 0) {
       lines.push(en ? "## Memories written in this session" : "## 本会话写过的记忆");
-      // 清洗记忆内容，防止注入攻击
-      for (const e of writes) lines.push("- [" + e.level + "] " + sanitizeLine(e.content));
+      let length = lines[0].length;
+      for (const e of writes) {
+        const prefix = `- [${e.level}] `;
+        const content = sanitizeLine(e.content);
+        if (content) contentStarts.push(length + 1 + prefix.length);
+        lines.push(prefix + content);
+        length += 1 + prefix.length + content.length;
+      }
     }
     const projects = (this.sessionProjects.get(sessionId) ?? []).filter((p) => project === undefined || p === project);
     if (projects.length > 0) {
@@ -129,9 +171,11 @@ export class SessionRenderState {
         lines.push("- " + sanitizeLine(p) + (en ? " (" + n + " entries)" : "（" + n + " 条）"));
       }
     }
-    let out = lines.join("\n");
-    if (out.length > max) out = out.slice(0, max - 1) + "…";
-    return out;
+    const raw = lines.join("\n");
+    const end = raw.length > max ? max - 1 : raw.length;
+    // 保留了部分正文也算一条；只有标题、层名前缀或项目提示不算。
+    const items = contentStarts.filter(start => start < end).length;
+    return { text: raw.length > max ? raw.slice(0, end) + "…" : raw, items, trimmed: writes.length - items };
   }
 }
 
@@ -147,13 +191,12 @@ function userProfileBlock(host: RenderHost): string | undefined {
   const profileConfig = host.config.profile ?? DEFAULT_PROFILE_CONFIG;
   if (!(profileConfig.enabled && profileConfig.injectToS2)) return undefined;
   const profile = generateUserProfile(host.env, profileConfig);
-  const itemCount =
-    profile.preferences.length +
-    profile.communicationStyle.length +
-    profile.goals.length +
-    profile.boundaries.length +
-    profile.relationship.length;
-  if (itemCount === 0) return undefined;
+  // 保留原对象的来源校验关联，generateProfileInjection 会据裁剪后的条目重算摘要。
+  const categories = ["preferences", "communicationStyle", "goals", "boundaries", "relationship"] as const;
+  for (const key of categories) {
+    profile[key] = profile[key].filter(item => item.trace && !item.trace.project);
+  }
+  if (!categories.some(key => profile[key].length)) return undefined;
   const text = generateProfileInjection(profile, profileConfig);
   // 段标题由 renderAll 按 promptLang 统一加；去掉注入文本自带的中文标题，避免重复与语言错配
   const body = text.replace(/^## [^\n]*\n+/, "");
@@ -238,8 +281,8 @@ export function previewWithContext(
 }
 
 /** S2 快照取材：soul / user / rules / project 的 active 条目 + tier=core 的 fact/lesson/topic（open 冲突双方便都不注入） */
-function inProject(entry: MemoryEntry, project?: string): boolean {
-  return project === undefined || !entry.project || entry.project === project;
+function inProject(entry: MemoryEntry, project?: string, now = Date.now()): boolean {
+  return !exclusion(entry, project, now);
 }
 
 export function snapshotItems(host: RenderHost, project?: string): MemoryEntry[] {
@@ -269,12 +312,14 @@ export function renderTurn(
   input: TurnInput,
 ): { result: RenderResult; inject: boolean; s2: string; s3: string } {
   const t0 = nowMs();
+  const turn = prepareTurn(host, input);
+  const recall = (query: string) => withQuestion(turn.question, turn.diagnostics, () => host.recall(query, recallOptions(host, input)));
   let hits: RankedHit[] = [];
-  if (input.query?.trim() && !host.paused) {
-    hits = host.recall(input.query, recallOptions(host, input));
+  if (input.query?.trim() && !host.paused && !turn.question.kinds.includes("history")) {
+    hits = recall(input.query);
   }
   const recalledAt = nowMs();
-  const out = finishTurn(host, state, input, hits);
+  const out = finishTurn(host, state, turn, hits);
   recordInject(host, input, out, recalledAt - t0, nowMs() - t0);
   return out;
 }
@@ -290,22 +335,24 @@ export async function renderTurnAsync(
   input: TurnInput,
 ): Promise<{ result: RenderResult; inject: boolean; s2: string; s3: string }> {
   const t0 = nowMs();
+  const turn = prepareTurn(host, input);
+  const recall = (query: string) => withQuestion(turn.question, turn.diagnostics, () => host.recall(query, recallOptions(host, input)));
   let hits: RankedHit[] = [];
-  if (input.query?.trim() && !host.paused) {
+  if (input.query?.trim() && !host.paused && !turn.question.kinds.includes("history")) {
     const opts = recallOptions(host, input);
     if (host.recallAsync) {
       try {
-        hits = await host.recallAsync(input.query, opts);
+        hits = await withQuestion(turn.question, turn.diagnostics, () => host.recallAsync!(input.query!, opts));
       } catch (e) {
         host.warn?.("async recall failed, falling back to sync: " + String(e));
-        hits = host.recall(input.query, opts);
+        hits = recall(input.query);
       }
     } else {
-      hits = host.recall(input.query, opts);
+      hits = recall(input.query);
     }
   }
   const recalledAt = nowMs();
-  const out = finishTurn(host, state, input, hits);
+  const out = finishTurn(host, state, turn, hits);
   recordInject(host, input, out, recalledAt - t0, nowMs() - t0);
   return out;
 }
@@ -322,14 +369,14 @@ function nowMs(): number {
 function recordInject(
   host: RenderHost,
   input: TurnInput,
-  out: { result: RenderResult; inject: boolean; s2: string; s3: string },
+  out: ReturnType<typeof finishTurn>,
   recallMs: number,
   injectMs: number,
 ): void {
   if (host.env.readonly) return;
   try {
-    let items = 0;
-    for (const seg of out.result.segments) items += seg.items;
+    let items = out.replayItems ?? 0;
+    for (const seg of out.result.segments) if (seg.name !== "s1-persona") items += seg.items;
     recordInjectMetric(host.env, {
       sessionId: input.sessionId,
       at: Date.now(),
@@ -352,7 +399,13 @@ function recallOptions(host: RenderHost, input: TurnInput) {
   };
 }
 
+function prepareTurn(host: RenderHost, input: TurnInput) {
+  const question = input.question ?? classifyQuestion(input.query ?? "", { ...input, language: host.config.promptLang });
+  return { ...input, question, diagnostics: recallDiagnostics() };
+}
+
 interface TurnInput {
+  question?: QuestionContext;
   project?: string;
   sessionId: string;
   first: boolean;
@@ -369,19 +422,63 @@ interface TurnInput {
 function finishTurn(
   host: RenderHost,
   state: SessionRenderState,
-  input: TurnInput,
+  input: TurnInput & { question: QuestionContext; diagnostics: RecallDiagnostics },
   hits: RankedHit[],
-): { result: RenderResult; inject: boolean; s2: string; s3: string } {
+): { result: RenderResult; inject: boolean; s2: string; s3: string; replayItems?: number } {
   // 使用会话级 persona（如果有）
-  hits = hits.filter((hit) => inProject(hit.entry, input.project));
+  const { question, diagnostics } = input;
+  const focused = !!question.identity || question.kinds.length > 0;
   const personaCfg = host.getPersonaForSession(input.sessionId);
+  if (question.kinds.includes("history")) {
+    const budget = host.config.budget;
+    const { past, current } = temporalEvidence(host, input.query ?? "", question, budget.recallMaxItems);
+    const result = renderAll({ persona: personaCfg, modelHint: input.modelHint, budget, snapshotItems: [], delta: [], recallHits: [], promptLang: host.config.promptLang });
+    const rows = past.flatMap((row, i) => current?.[i] ? [row, current[i]] : [row]).concat(current?.slice(past.length) ?? []);
+    const selected = rows.slice(0, budget.recallMaxItems);
+    let s3 = "";
+    while (selected.length) {
+      const historicalEvidence = selected.filter(r => r.routes.includes("history")).map(r => r.content);
+      const currentEvidence = selected.filter(r => !r.routes.includes("history")).map(r => r.content);
+      const text = JSON.stringify({ asOf: question.asOf ?? null, historicalEvidence,
+        ...(current ? { currentEvidence, historyUnknown: !historicalEvidence.length, currentUnknown: !currentEvidence.length } : {}) });
+      if (text.length <= budget.recallMaxChars) { s3 = text; break; }
+      selected.pop();
+    }
+    if (!s3 && !host.paused) s3 = unknownAnswer(question).slice(0, budget.recallMaxChars);
+    const segment = { name: "s3-recall" as const, items: selected.length, trimmed: rows.length - selected.length, chars: s3.length, text: s3 };
+    result.segments = [...result.segments.filter(s => s.name === "s1-persona"), segment];
+    result.s2 = "";
+    result.s3 = result.dynamicContext = s3;
+    result.hash = renderHash([result.s1.prefix, result.s1.thinking, result.s1.suffix, "", s3]);
+    if (!host.env.readonly && !host.paused) {
+      try {
+        addLedger(host.env, { sessionId: input.sessionId, segment: segment.name, chars: segment.chars, items: segment.items, trimmed: segment.trimmed, detail: JSON.stringify({ history: selected.map(r => r.id) }) });
+      } catch { host.warn?.("history ledger unavailable"); }
+    }
+    return { result, inject: !host.paused, s2: "", s3 };
+  }
   const frozenIds = openConflictIds(host.env);
+  const now = Date.now();
+  const allowed = (entry: MemoryEntry) => !exclusion(entry, input.project, now, frozenIds) && matchesQuestion(question, entry, host.config.searchTerms.enabled);
+  const grouped = new Map<Level, string[]>();
+  for (const { id, entry } of hits) {
+    const ids = grouped.get(entry.level) ?? [];
+    ids.push(id);
+    grouped.set(entry.level, ids);
+  }
+  const verified = new Map<string, number>();
+  for (const [level, ids] of grouped) {
+    for (const entry of host.listMemory({ level, ids, status: "active" })) {
+      if (allowed(entry)) verified.set(entry.id, entry.updatedAt);
+    }
+  }
+  hits = hits.filter(hit => verified.get(hit.id) === hit.entry.updatedAt);
   const delta: DeltaChange[] = input.first
     ? []
     : redactDelta(
         host,
         computeDelta(host.env, input.sessionId, input.baseline).filter((d) =>
-          !frozenIds.has(d.entry.id) && inProject(d.entry, input.project)),
+          allowed(d.entry)),
       );
   if (input.query?.trim() && !host.paused) {
     // 只读模式下 bumpAccess/logRecall 失败不影响注入
@@ -400,61 +497,39 @@ function finishTurn(
       }
     }
   }
-  // 仅关键词与语义两路都空时才走原文旁路（语义路默认关，视为常空）
-  const quotes = !input.first && input.project === undefined && hits.length === 0 ? quoteLookup(host, input.query ?? "") : [];
+  // 仅关键词与语义两路都空时才走原文旁路
+  const quotes = !focused && !input.first && input.project === undefined && hits.length === 0 ? quoteLookup(host, input.query ?? "") : [];
   // 约定小节；内容和本会话上次注入的一样就不再注入（同 delta 无变化零注入）
-  const promises = host.config.promise.enabled ? state.promisesFor(input.sessionId, promiseLines(host, Date.now(), input.project), input.first) : [];
+  const promises = (!focused || question.kinds.includes("promise")) && host.config.promise.enabled
+    ? state.promisesFor(input.sessionId, promiseLines(host, now, input.project), input.first || focused) : [];
   const result = renderAll({
     persona: personaCfg,
     modelHint: input.modelHint,
     budget: host.config.budget,
-    snapshotItems: input.first ? snapshotItems(host, input.project) : [],
+    snapshotItems: input.first ? snapshotItems(host, input.project).filter(allowed) : [],
     delta,
     recallHits: hits,
     quotes,
     promises,
-    // 画像汇总所有项目，没有项目过滤接口；有明确作用域时不注入跨项目摘要。
-    userProfile: input.first && input.project === undefined ? userProfileBlock(host) : undefined,
+    userProfile: !focused && input.first && !input.project ? userProfileBlock(host) : undefined,
     firstTurn: input.first,
     promptLang: host.config.promptLang,
   });
-  // 只读模式下 addLedger 失败不影响注入
-  if (!host.env.readonly) {
-    for (const seg of result.segments) {
-      try {
-        addLedger(host.env, {
-          sessionId: input.sessionId,
-          segment: seg.name,
-          chars: seg.chars,
-          items: seg.items,
-          trimmed: seg.trimmed,
-          // 召回段逐条记命中解释（层、重要度、路由、关联类型、衰减、去同质、反刍），注入页展示
-          detail:
-            seg.name === "s3-recall" && hits.length > 0 && seg.items > 0
-              ? recallDetail(hits.slice(0, seg.items))
-              : undefined,
-        });
-      } catch (e) {
-        host.warn?.("addLedger failed (readonly?): " + String(e));
-      }
-    }
-  }
+  const recallSegment = result.segments.find(s => s.name === "s3-recall");
+  diagnostics.returned = recallSegment?.items ?? 0;
+  diagnostics.trimmed += recallSegment?.trimmed ?? 0;
+  const extraRows: Array<{ segment: string; chars: number; items: number; trimmed: number }> = [];
   const inject = !host.paused;
   let s2 = input.first ? result.s2 : "";
   // 首轮约定仍跟在快照后，只把预算裁剪后的召回段放入 S3。
   const promiseText = result.segments.find((s) => s.name === "s3-promise")?.text ?? "";
   if (input.first && promiseText) s2 = s2 ? s2 + "\n\n" + promiseText : promiseText;
-  if (input.first && input.replay) {
-    const extra = state.replayBlock(host, input.sessionId, input.project);
-    if (extra) s2 = s2 ? s2 + "\n\n" + extra : extra;
-    // 只读模式下 addLedger 失败不影响注入
-    if (!host.env.readonly) {
-      try {
-        addLedger(host.env, { sessionId: input.sessionId, segment: "s2-replay", chars: s2.length, items: 0, trimmed: 0 });
-      } catch (e) {
-        host.warn?.("addLedger failed (readonly?): " + String(e));
-      }
-    }
+  let replayItems = 0;
+  if (!focused && input.first && input.replay) {
+    const extra = state.replayStats(host, input.sessionId, input.project);
+    replayItems = extra.items;
+    if (extra.text) s2 = s2 ? s2 + "\n\n" + extra.text : extra.text;
+    extraRows.push({ segment: "s2-replay", chars: extra.text.length, items: extra.items, trimmed: extra.trimmed });
   }
   // S3 末尾的【待整理】一行（数量变化才出现，每会话每天最多一次）
   let s3 = input.first ? result.segments.find((s) => s.name === "s3-recall")?.text ?? "" : result.s3;
@@ -467,17 +542,28 @@ function finishTurn(
     }
     if (line) {
       s3 = s3 ? s3 + "\n\n" + line : line;
-      // 只读模式下 addLedger 失败不影响注入
-      if (!host.env.readonly) {
-        try {
-          addLedger(host.env, { sessionId: input.sessionId, segment: "s3-curate", chars: line.length, items: 1, trimmed: 0 });
-        } catch (e) {
-          host.warn?.("addLedger failed (readonly?): " + String(e));
-        }
-      }
+      extraRows.push({ segment: "s3-curate", chars: line.length, items: 0, trimmed: 0 });
     }
   }
-  return { result, inject, s2, s3 };
+  const fallback = question.kinds.length > 0 && !s2 && !s3;
+  if (fallback) s3 = unknownAnswer(question).slice(0, host.config.budget.recallMaxChars);
+  // 最终装配后再记账，暂停只记监控，兜底回答也占用召回预算。
+  if (inject && !host.env.readonly) {
+    try {
+      for (const seg of result.segments) {
+        const recall = seg.name === "s3-recall";
+        addLedger(host.env, {
+          sessionId: input.sessionId, segment: seg.name,
+          chars: recall && fallback ? s3.length : seg.chars, items: seg.items, trimmed: seg.trimmed,
+          detail: recall ? [recallDetail(hits.slice(0, seg.items)), JSON.stringify(diagnostics)].filter(Boolean).join("\n") : undefined,
+        });
+      }
+      for (const row of extraRows) addLedger(host.env, { sessionId: input.sessionId, ...row });
+    } catch (e) {
+      host.warn?.("addLedger failed: " + String(e));
+    }
+  }
+  return { result, inject, s2, s3, replayItems };
 }
 
 /** S3 约定小节的行（绝对日期） */
@@ -492,10 +578,10 @@ export function promiseLines(host: RenderHost, now: number = Date.now(), project
   return list.map((e) => promiseLine(e, now, tz, host.config.promptLang === "en" ? "en" : "zh"));
 }
 
-/** 会话原文旁路：默认关闭；FTS 索引未建时返回空 */
-export function quoteLookup(host: Pick<RenderHost, "env" | "config">, query: string): QuoteHit[] {
-  if (host.config.quote.enabled !== true || !query) return [];
-  return queryQuotes(host.env, query, 3);
+/** 会话原文旁路：FTS 索引未建时返回空 */
+export function quoteLookup(host: Pick<RenderHost, "env" | "config" | "paused">, query: string): QuoteHit[] {
+  if (host.paused || host.config.quote.enabled !== true || !query || !zstdAvailable()) return [];
+  return queryQuotes(host.env, query, 3, { indexDays: host.config.quote.indexDays, sessionsDir: quoteSessionsDir(host) });
 }
 
 /** 原文旁路数据源：$DSH_HOME/sessions（config.quote.sessionsDir 可覆盖） */
@@ -513,19 +599,31 @@ export function quoteSessionsDir(host: Pick<RenderHost, "env" | "config">): stri
  * zstd 不可用时强制 quote.enabled=false（降级分支），返回 available:false。
  */
 export async function refreshQuoteIndex(
-  host: Pick<RenderHost, "env" | "config">,
-  opts?: { now?: number },
+  host: Pick<RenderHost, "env" | "config" | "paused"> & { canRunBackground(): boolean },
+  opts?: { now?: number; stopped?: () => boolean },
 ): Promise<QuoteSyncReport> {
+  const empty = (reason: QuoteSyncReport["reason"]): QuoteSyncReport =>
+    ({ available: reason !== "zstd", files: 0, indexed: 0, skipped: 0, pruned: 0, rows: 0, reason });
+  if (opts?.stopped?.()) return empty("cancelled");
   if (!zstdAvailable()) {
     host.config.quote.enabled = false;
-    return { available: false, files: 0, indexed: 0, skipped: 0, pruned: 0, rows: 0 };
+    return empty("zstd");
   }
-  if (host.config.quote.enabled !== true) {
-    return { available: true, files: 0, indexed: 0, skipped: 0, pruned: 0, rows: 0 };
-  }
+  if (host.config.quote.enabled !== true) return empty("disabled");
+  if (host.env.readonly) return empty("readonly");
+  if (host.paused) return empty("paused");
+  if (!host.canRunBackground()) return empty("lease");
+  const sessionsDir = quoteSessionsDir(host);
+  const indexDays = host.config.quote.indexDays;
+  let leaseCheck = Date.now();
   return syncSessionIndex(host.env, {
-    sessionsDir: quoteSessionsDir(host),
-    indexDays: host.config.quote.indexDays,
-    now: opts?.now,
+    sessionsDir, indexDays, now: opts?.now,
+    active: () => {
+      if (opts?.stopped?.() || host.paused || host.config.quote.enabled !== true ||
+          host.config.quote.indexDays !== indexDays || quoteSessionsDir(host) !== sessionsDir) return false;
+      if (Date.now() - leaseCheck < 30000) return true;
+      leaseCheck = Date.now();
+      return host.canRunBackground();
+    },
   });
 }

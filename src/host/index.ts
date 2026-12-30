@@ -4,8 +4,10 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { sessionPersonaDelta } from "./session-personas";
+import type { PersonaConfig } from "../core/types";
 import { rememberPreference } from "./auto-memory";
-import { identityContext, identityForTool, identityQuestion, setIdentityTurn } from "./identity";
+import { classifyQuestion, identityContext, identityForTool, projectOf, questionForTool, setQuestionTurn } from "./identity";
 import { openWeaveDb, type WeaveEnv } from "../store/db";
 import { defaultDataDir, readPointer, readSettings } from "./location";
 import { turnBaseline } from "../store/dao";
@@ -16,6 +18,7 @@ import { buildWeaveCommand, type CommandDeps } from "./commands";
 import { buildSections, registerSections, waitFor, type RegisteredSection, type SectionHost } from "./sections";
 import { WeaveService, defaultConfig, type WeaveConfig } from "./service";
 import { buildRpcDescriptors, invokeRpc } from "./rpc";
+import { updatesFor } from "./update";
 import { buildTools, sessionIdOf, type ToolExec, type WeaveTool } from "./tools";
 import { buildTurnNotice } from "./turn-notice";
 
@@ -262,6 +265,7 @@ export function openService(
     // 关连接时顺手让出租约：同一进程重开库不必干等 TTL
     const closeEnv = env.close.bind(env);
     env.close = () => {
+      service.closeEmbedding();
       try {
         lease.release();
       } catch {
@@ -270,19 +274,14 @@ export function openService(
       closeEnv();
     };
   }
-  // 配置了 embedding 才装配 provider；没配置时自动探测本机 / 云端 embedding。
-  // 「向量检索默认打开」：显式配置（含显式关闭）优先，其余情况启动后台探测。
+  // 不跨来源拼接地址、凭据与授权；显式关闭优先于历史设置。
   try {
-    // 记下配置：configureEmbedding 在显式关闭时会把 config.embedding 清空
-    const embeddingConfig = service.config.embedding;
-    const emb = service.configureEmbedding(embeddingConfig);
-    if (emb.ok) {
-      // 显式配置已生效
-    } else if (embeddingConfig) {
-      warnings.push("embedding provider not ready: " + emb.message);
-    } else {
-      service.scheduleEmbeddingDiscovery();
-    }
+    const explicit = config?.embedding;
+    const historical = saved.embedding?.source && saved.embedding.source !== "manual";
+    const selected = explicit?.enabled === false || (explicit && historical && saved.embedding?.enabled !== false)
+      ? explicit : saved.embedding ?? explicit;
+    const emb = service.initializeEmbedding(selected, selected === saved.embedding);
+    if (!emb.ok && selected) warnings.push("embedding provider not ready: " + emb.message);
   } catch (e) {
     warnings.push("embedding provider setup failed: " + String(e));
   }
@@ -344,8 +343,17 @@ export function needsReplay(messages: unknown[]): boolean {
   return lastCompact >= 0 && lastSnapshot < lastCompact;
 }
 
-/** 每个 agent 本轮开始的时刻（pre-step step 1 记录），轮后通知用它圈定 audit 窗口 */
-const turnStartByAgent = new WeakMap<object, number>();
+interface NoticeTurn {
+  since: number;
+  afterId: number;
+  sessionId: string;
+  turn?: number;
+  stopped?: boolean;
+  notified?: boolean;
+  pending?: Promise<void>;
+  review?: () => Promise<boolean>;
+}
+const turns = new WeakMap<object, NoticeTurn>();
 
 type NoticeSession = { append?: (type: string, data: unknown, opts?: unknown) => unknown };
 
@@ -358,17 +366,13 @@ export function appendTurnNotice(service: WeaveService, agent: unknown, warn: (m
   if (!agent || typeof agent !== "object") return false;
   const session = (agent as { session?: NoticeSession }).session;
   if (!session || typeof session.append !== "function") return false;
-  const since = turnStartByAgent.get(agent);
-  if (since === undefined) return false;
+  const turn = turns.get(agent);
+  if (!turn || turn.notified || sessionIdOf({ agent, sessionId: turn.sessionId }) !== turn.sessionId) return false;
   try {
     const cfg = service.config.governance?.turnNotice ?? { enabled: true };
-    const sessionId = sessionIdOf({ agent });
-    const notice = buildTurnNotice(service.env, since, service.config.promptLang ?? "zh", cfg, sessionId);
+    const notice = buildTurnNotice(service.env, turn.since, service.config.promptLang ?? "zh", cfg, turn.sessionId, turn.afterId);
     if (!notice.enabled) return false;
-    // 同一轮里 turn-stopping 可能再次触发：窗口前移，避免重复计数。
-    // +1 让边界严格晚于本轮通知：否则第二次触发与写入落在同一毫秒时，
-    // `ts >= since` 仍会把那条 audit 算进来，于是又发一张卡片。
-    turnStartByAgent.set(agent, Date.now() + 1);
+    turn.notified = true;
     session.append("user/message", {
       id: randomUUID(),
       role: "user",
@@ -391,11 +395,43 @@ function registerTurnNotice(ctx: unknown, service: WeaveService, warn: (message:
     return null;
   }
   // serial 事件：返回 undefined，不拦截后续处理器
+  let disposed = false;
   const dispose = eventContext.on.call(ctx, "agent/turn-stopping", (raw) => {
-    appendTurnNotice(service, (raw as { agent?: unknown } | null)?.agent, warn);
+    const input = raw as PreStepPayload | null;
+    const agent = input?.agent;
+    if (disposed || !agent || typeof agent !== "object") return;
+    const turn = turns.get(agent);
+    // agent 可能已切换会话；事件自带的标识不能被当前 session.id 覆盖。
+    const eventSid = sessionIdOf({ sessionId: input?.sessionId });
+    if (!turn || turn.stopped || (eventSid != null && eventSid !== turn.sessionId) ||
+        (input?.turn != null && turn.turn != null && input.turn !== turn.turn) ||
+        sessionIdOf({ agent, sessionId: turn.sessionId }) !== turn.sessionId) return;
+    turn.stopped = true;
+    const review = turn.review;
+    turn.review = undefined;
+    const sub = isSubagent(agent);
+    const complete = () => {
+      if (disposed) return;
+      if (turns.get(agent) === turn) appendTurnNotice(service, agent, warn);
+      if (!sub) void service.organizeAfterTurn().catch(() => warn("post-turn indexing failed"));
+    };
+    if (!sub && review && !service.paused && !service.env.readonly && service.config.write.autoMemory !== false) {
+      const finish = service.activity.begin(turn.sessionId);
+      turn.pending = review().then(written => {
+        complete();
+        finish(written || "checked");
+      }, () => {
+        finish(false);
+        warn("post-turn memory check failed");
+        complete();
+      });
+    } else complete();
     return undefined;
   });
-  return typeof dispose === "function" ? dispose as () => void : () => undefined;
+  return () => {
+    disposed = true;
+    if (typeof dispose === "function") dispose();
+  };
 }
 
 /** 本轮已提示过反思的 agent（每轮最多一次；step 1 时清除） */
@@ -434,7 +470,29 @@ export function resetReflect(agent: object): void {
   reflectHinted.delete(agent);
 }
 
-function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (message: string) => void): (() => void) | null {
+const sessionSection = "memweave:session-persona";
+type ContextSection = { name: string; text: string };
+function snapshotContent(sections: ContextSection[]) {
+  const text = "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" +
+    sections.map(section => section.text).join("\n\n");
+  return [{ type: "text", text }];
+}
+
+// 宿主可能把上一步快照带回；仅替换本插件的会话段，不改原消息或其他段。
+function stripSessionPersona(decision: PreStepDecision, removed: ContextSection[]): PreStepDecision {
+  const messages = decision.messages.flatMap(raw => {
+    const message = raw as { source?: { kind?: string; sections?: ContextSection[] } } | null;
+    const source = message?.source;
+    if (source?.kind !== "runtime-context" || !Array.isArray(source.sections) ||
+        !source.sections.some(s => s?.name === sessionSection)) return [raw];
+    removed.push(...source.sections.filter(s => s?.name === sessionSection));
+    const sections = source.sections.filter(s => s?.name !== sessionSection);
+    return sections.length ? [{ ...message, content: snapshotContent(sections), source: { ...source, sections } }] : [];
+  });
+  return removed.length ? { ...decision, messages } : decision;
+}
+
+function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (message: string) => void, getBase: () => PersonaConfig): (() => void) | null {
   const eventContext = ctx as {
     on?: (event: string, handler: (payload: unknown, next: () => unknown) => unknown) => unknown;
   };
@@ -447,45 +505,72 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
   const stateBySession = new Map<string, { project: string; db: WeaveEnv["db"]; baseline: Map<string, number>; lastAccess: number }>();
   
   const dispose = eventContext.on.call(ctx, "agent/pre-step", async (raw, next) => {
-    const decision = await next() as PreStepDecision;
-    if (!decision || decision.kind !== "enter" || !Array.isArray(decision.messages)) return decision;
+    const incoming = await next() as PreStepDecision;
+    if (!incoming || incoming.kind !== "enter" || !Array.isArray(incoming.messages)) return incoming;
+    const existing: ContextSection[] = [];
+    const decision = stripSessionPersona(incoming, existing);
     const input = raw as PreStepPayload;
     if (!input.agent || typeof input.agent !== "object") return decision;
     
     const agent = input.agent as { id?: unknown; sessionId?: unknown; project?: unknown; session?: { id?: unknown; project?: unknown } };
     const sessionId = sessionIdOf({ agent, sessionId: input.sessionId });
-    const project = [agent.session?.project, agent.project].find((p): p is string => typeof p === "string" && !!p.trim())?.trim();
+    const project = projectOf(agent);
     const messages = Array.isArray(input.messages) && input.messages.length ? input.messages : decision.messages;
     if (!sessionId) {
       warn("agent/pre-step: sessionId missing");
       return decision;
     }
 
+    const turnNo = service.beginTurn(sessionId, input.turn, input.step);
+    const prior = turns.get(agent);
+    if (input.step === 1 || prior?.sessionId !== sessionId) {
+      if (prior?.pending && prior.sessionId === sessionId) await prior.pending;
+      turns.delete(agent);
+      service.recordBadgeChars(sessionId, service.paused ? null : 0);
+    }
     if (service.paused) {
-      setIdentityTurn(service, sessionId);
+      setQuestionTurn(service, sessionId);
       return decision;
     }
     const query = textFromTurnMessages(messages);
-    if (input.step === 1) setIdentityTurn(service, sessionId, identityQuestion(query));
+    const cached = questionForTool(service, sessionId);
+    const question = input.step === 1 || !cached || cached.project !== project
+      ? classifyQuestion(query, { sessionId, project, language: service.config.promptLang }) : cached;
+    setQuestionTurn(service, sessionId, question);
     const identity = identityForTool(service, sessionId);
     if (identity) {
       stateBySession.delete(sessionId);
       if (input.step !== 1 && decision.messages.some(m => (m as { source?: { sections?: Array<{ name?: string }> } } | null)?.source?.sections?.some(s => s.name === "memweave:identity"))) return decision;
       const text = "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" + JSON.stringify(identityContext(service, identity, sessionId));
+      service.recordBadgeChars(sessionId, text.length);
       return { ...decision, messages: [...decision.messages, {
         id: randomUUID(), role: "user", content: [{ type: "text", text }],
         source: { kind: "runtime-context", form: "snapshot", sections: [{ name: "memweave:identity", text }] },
       }] };
     }
     // 显式空串仅代表全局；只有直接 API 省略 project 才是不限项目。
-    const scope = { project: project ?? "" };
+    const scope = { project, question };
     const previous = stateBySession.get(sessionId);
     const state = previous?.project === scope.project && previous.db === service.env.db ? previous : undefined;
     const reason = previous && !state ? "scope_reset" : !state ? "initial" : "continuation";
+    const personaSections = (): ContextSection[] => {
+      if (question.identity || !service.config.multiPersona?.enabled || service.paused) return [];
+      const base = getBase();
+      const text = sessionPersonaDelta(base, service.getPersonaForSession(sessionId, base));
+      return text ? [{ name: sessionSection, text }] : [];
+    };
     if (input.step !== 1 && state) {
       try {
+        const extra = [];
+        const sections = personaSections();
+        // 同轮工具步复用已有快照，避免用仅含人格的快照覆盖 S2/S3。
+        const reuse = sections.length === 1 && existing.length === 1 && existing[0].text === sections[0].text;
+        const current = reuse ? incoming : decision;
+        if (!reuse && sections.length) extra.push({ id: randomUUID(), role: "user", content: snapshotContent(sections),
+          source: { kind: "runtime-context", form: "snapshot", sections } });
         const hint = reflectHint(service, input.agent as object, input.step);
-        if (hint) return { ...decision, messages: [...decision.messages, hint] };
+        if (hint) extra.push(hint);
+        return extra.length ? { ...current, messages: [...current.messages, ...extra] } : current;
       } catch (error) {
         warn("reflect hint failed: " + String(error));
       }
@@ -493,11 +578,19 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
     }
     
     reflectHinted.delete(input.agent as object);
-    turnStartByAgent.set(input.agent as object, Date.now());
+    const notice: NoticeTurn = turns.get(agent) ?? { since: Date.now(), afterId: 0, sessionId, turn: input.turn };
+    if (!turns.has(agent)) {
+      try {
+        // 相邻两轮可能落在同一毫秒，另取审计高水位排除上一轮。
+        notice.afterId = Number(service.env.db.prepare("SELECT max(id) AS id FROM audit_log").get()?.id ?? 0);
+      } catch { /* 保留时间窗口 */ }
+      turns.set(agent, notice);
+    }
 
-    const turnNo = service.beginTurn(sessionId);
     try {
-      if (input.step === 1 && Array.isArray(input.messages)) await rememberPreference(service, input.messages, sessionId, turnNo);
+      if (input.step === 1 && Array.isArray(input.messages)) {
+        await rememberPreference(service, input.messages, sessionId, turnNo, review => { notice.review = review; });
+      }
     } catch {
       warn("Auto preference failed; continuing turn injection");
     }
@@ -511,23 +604,27 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
         sessionId,
         first: !state || replay,
         replay,
-        query: textFromTurnMessages(messages) || undefined,
+        query: query || undefined,
         baseline: state?.baseline ?? new Map(),
         turn: turnNo,
       });
-      if (!turn.inject) return decision;
+      if (!turn.inject || service.env.db !== db || questionForTool(service, sessionId) !== question) return decision;
 
       const sections = [
+        ...(question.identity ? [{ name: "memweave:identity", text: JSON.stringify(identityContext(service, question.identity, sessionId, true)) }] : []),
+        ...personaSections(),
         ...(turn.s2 ? [{ name: "memweave:s2-snapshot", text: turn.s2 }] : []),
         ...(turn.s3 ? [{ name: "memweave:s3-dynamic", text: turn.s3 }] : []),
       ];
+      service.recordBadgeChars(sessionId, sections.reduce((total, section) => total + section.text.length, 0));
       service.logger?.info("[Injection] pre-step", {
         scope: project ? "project" : "global_only",
         reason: replay ? "compact_replay" : reason,
         outcome: sections.length ? "injected" : "empty",
       });
-      const newState = { ...scope, db, baseline, lastAccess: Date.now() };
-      stateBySession.set(sessionId, newState);
+      const newState = { project, db, baseline, lastAccess: Date.now() };
+      if (question.identity || question.kinds.some(k => k !== "preference")) stateBySession.delete(sessionId);
+      else stateBySession.set(sessionId, newState);
       
       // LRU 500
       if (stateBySession.size > 500) {
@@ -544,12 +641,10 @@ function registerTurnInjection(ctx: unknown, service: WeaveService, warn: (messa
       
       if (sections.length === 0) return decision;
 
-      const text = "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" +
-        sections.map((section) => section.text).join("\n\n");
       const contextMessage = {
         id: randomUUID(),
         role: "user",
-        content: [{ type: "text", text }],
+        content: snapshotContent(sections),
         source: { kind: "runtime-context", form: "snapshot", sections },
       };
       return { ...decision, messages: [...decision.messages, contextMessage] };
@@ -620,6 +715,7 @@ const plugin: WeavePlugin = {
     const disposers: Array<() => void> = [];
     let sectionHandles: RegisteredSection[] = [];
 
+    let frozenPersona: PersonaConfig | undefined;
     const rebuildSections = (): void => {
       for (const h of sectionHandles) {
         try {
@@ -635,7 +731,8 @@ const plugin: WeavePlugin = {
         return;
       }
       try {
-        const specs = buildSections(service.persona().config, undefined, service.config.budget);
+        frozenPersona = service.persona().config;
+        const specs = buildSections(frozenPersona, undefined, service.config.budget);
         sectionHandles = registerSections(svc, specs, warn);
         // 记录已注册的段名和时间
         service.sectionNames = sectionHandles.map(h => h.name);
@@ -649,7 +746,7 @@ const plugin: WeavePlugin = {
     service.reloadHook = rebuildSections;
 
     try {
-      const stopTurnInjection = registerTurnInjection(ctx, service, warn);
+      const stopTurnInjection = registerTurnInjection(ctx, service, warn, () => frozenPersona ?? service.persona().config);
       if (stopTurnInjection) disposers.push(stopTurnInjection);
     } catch (e) {
       warn("agent/pre-step registration failed: " + String(e));
@@ -663,11 +760,14 @@ const plugin: WeavePlugin = {
     }
 
     // systemPrompt 服务轮询等待（20s 警告，最多 60s）
+    const discovery = new AbortController();
+    disposers.push(() => discovery.abort());
     void waitFor(() => {
       const svc = ctxGet(ctx, "systemPrompt") as SectionHost | undefined;
       return svc && typeof svc.section === "function" ? svc : undefined;
-    }, 60000)
+    }, 60000, 250, discovery.signal)
       .then((svc) => {
+        if (discovery.signal.aborted) return;
         if (!svc) {
           warn("systemPrompt service timeout (60s): persona sections not registered");
           return;
@@ -707,6 +807,10 @@ const plugin: WeavePlugin = {
       warn("tools registration failed: " + String(e));
     }
 
+    const updater = updatesFor(service);
+    disposers.push(() => updater.dispose());
+    if (!process.env.VITEST && process.env.NODE_ENV !== "test" && !process.env.NODE_TEST_CONTEXT) updater.start();
+
     // Typert Remote 服务异步注册，不阻塞 apply：网关在 internal/service 事件时会重建端点索引
     // 注册稍晚也能被发现。dispose 先于注册完成时跳过注册，避免卸载后仍挂着服务。
     let remoteDisposed = false;
@@ -719,6 +823,8 @@ const plugin: WeavePlugin = {
         new WeaveRemoteService(ctx as object, service);
       })
       .catch((e: unknown) => warn("Typert Remote service registration failed: " + String(e)));
+
+    disposers.push(service.startQuoteSync());
 
     // dream 自动收梭：每 10 分钟看一次，空闲且非峰时才真正跑（runDream 内部判定）；
     // 附录 A lifecycle.autoDream=false 可整体关掉自动触发。
@@ -761,6 +867,7 @@ const plugin: WeavePlugin = {
         }
       }
       try {
+        service.activity.dispose();
         clearInterval(dreamTimer);
         clearInterval(vectorTimer);
         service.reloadHook = null;
@@ -800,6 +907,7 @@ const plugin: WeavePlugin = {
 export { invokeRpc, buildRpcDescriptors, buildTools, WeaveService, defaultConfig };
 export { openWeaveDb, type WeaveEnv } from "../store/db";
 export { ensureSchema } from "../store/migrate";
+export { enableHistory, exportHistory, historyAt, pruneHistory } from "../store/history";
 export { renderAll, renderS1, renderS2, renderS3, sanitizeData } from "../core/render";
 export { buildSections, registerSections } from "./sections";
 export { runLine as runWeaveCommand } from "./commands";

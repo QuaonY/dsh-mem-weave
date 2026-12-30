@@ -309,26 +309,34 @@ function entryLine(e: MemoryEntry): string {
 
 function fitLines(
   header: string,
-  lines: string[],
+  entries: MemoryEntry[],
   maxChars: number,
   omittedTpl: string,
-): { text: string; items: number; trimmed: number } {
-  if (lines.length === 0) return { text: "", items: 0, trimmed: 0 };
-  const kept: string[] = [];
-  let used = header.length + 1;
-  let trimmed = 0;
-  for (const line of lines) {
-    const cost = line.length + 1;
-    if (used + cost > maxChars) {
-      trimmed += 1;
+  trimmedIds: string[],
+): { text: string; items: number } {
+  const kept: { id: string; line: string }[] = [];
+  let used = header.length;
+  for (const entry of entries) {
+    const line = entryLine(entry);
+    if (used + 1 + line.length > maxChars) {
+      trimmedIds.push(entry.id);
       continue;
     }
-    used += cost;
-    kept.push(line);
+    used += 1 + line.length;
+    kept.push({ id: entry.id, line });
   }
-  let text = header + "\n" + kept.join("\n");
-  if (trimmed > 0) text = text + "\n" + fill(omittedTpl, { n: String(trimmed) });
-  return { text, items: kept.length, trimmed };
+  // 尾标也占预算；按整行回退，省略数跨位时重新计算长度。
+  while (kept.length) {
+    const marker = trimmedIds.length ? "\n" + fill(omittedTpl, { n: String(trimmedIds.length) }) : "";
+    if (used + marker.length <= maxChars || kept.length === 1) {
+      const text = header + "\n" + kept.map(k => k.line).join("\n");
+      return { text: used + marker.length <= maxChars ? text + marker : text, items: kept.length };
+    }
+    const last = kept.pop()!;
+    used -= last.line.length + 1;
+    trimmedIds.push(last.id);
+  }
+  return { text: "", items: 0 };
 }
 
 /** S2 首轮快照：每层 ≤200 条、共 ≤snapshotMaxChars，按 importance→updated_at 选取 */
@@ -378,17 +386,13 @@ export function renderS2Full(
   // 画像块由 renderAll 统一追加在快照之后，这里只出数据规范说明 + 条目
   const header = tpl.snapshot + "\n" + tpl.dataNote;
   
-  const out = fitLines(header, picked.map(entryLine), b.snapshotMaxChars, tpl.omitted);
-  
-  // 合并 fitLines 产生的 trim
-  if (out.trimmed > 0 && !trimReason) {
+  const out = fitLines(header, picked, b.snapshotMaxChars, tpl.omitted, trimmedIds);
+  if (trimmedIds.length > capTrimmed && !trimReason) {
     trimReason = 'char-limit';
   }
-  
-  return { 
-    text: out.text, 
-    items: out.items, 
-    trimmed: out.trimmed + capTrimmed,
+  return {
+    ...out,
+    trimmed: trimmedIds.length,
     trimmedIds: trimmedIds.length > 0 ? trimmedIds : undefined,
     trimReason,
   };
@@ -422,7 +426,8 @@ export function renderDeltaSection(delta: DeltaChange[], budget?: BudgetConfig, 
   const carried: DeltaChange[] = [];
   const trimmedIds: string[] = [];
   let trimReason: 'item-limit' | 'char-limit' | undefined;
-  let used = tpl.delta.length + 1;
+  const header = tpl.delta + "\n" + tpl.dataNote;
+  let used = header.length;
   for (let i = 0; i < lines.length; i += 1) {
     const cost = lines[i].length + 1;
     if (kept.length >= S3_DELTA_ITEMS) {
@@ -441,7 +446,7 @@ export function renderDeltaSection(delta: DeltaChange[], budget?: BudgetConfig, 
     kept.push(lines[i]);
   }
   if (kept.length === 0) return { text: "", items: 0, trimmed: carried.length, trimmedIds, trimReason };
-  const text = tpl.delta + "\n" + tpl.dataNote + "\n" + kept.join("\n");
+  const text = header + "\n" + kept.join("\n");
   return { text, items: kept.length, trimmed: carried.length, trimmedIds, trimReason };
 }
 
@@ -455,7 +460,8 @@ export function renderRecallSection(hits: RankedHit[], budget?: BudgetConfig, pr
   const kept: string[] = [];
   const trimmedIds: string[] = [];
   let trimReason: 'item-limit' | 'char-limit' | undefined;
-  let used = tpl.recall.length + 1;
+  const header = tpl.recall + "\n" + tpl.dataNote;
+  let used = header.length;
   let trimmed = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -476,7 +482,7 @@ export function renderRecallSection(hits: RankedHit[], budget?: BudgetConfig, pr
     kept.push(line);
   }
   if (kept.length === 0) return { text: "", items: 0, trimmed, trimmedIds, trimReason };
-  const text = tpl.recall + "\n" + tpl.dataNote + "\n" + kept.join("\n");
+  const text = header + "\n" + kept.join("\n");
   return { text, items: kept.length, trimmed, trimmedIds, trimReason };
 }
 
@@ -571,10 +577,11 @@ export function renderAll(input: RenderInput): RenderResult {
   const tpl = promptTemplates(lang);
   const profileRaw = sanitizeData((input.userProfile ?? "").trim());
   const profileBlock = profileRaw ? tpl.userProfile + "\n\n" + profileRaw : "";
-  const s2Text =
-    profileBlock && input.firstTurn !== false
-      ? (s2.text ? s2.text + "\n\n" + profileBlock : profileBlock)
-      : s2.text;
+  const profileSuffix = profileBlock && s2.text ? "\n\n" + profileBlock : profileBlock;
+  const maxChars = (input.budget ?? DEFAULT_BUDGET).snapshotMaxChars;
+  // 快照优先；画像是附加块，不计入记忆条数，也不截断标题或正文。
+  const s2Text = input.firstTurn !== false && s2.text.length + profileSuffix.length <= maxChars
+    ? s2.text + profileSuffix : s2.text;
 
   const s1Text = [s1.prefix, s1.thinking, s1.suffix].filter((s) => s.length > 0).join("\n\n");
   const segments: RenderSegment[] = [

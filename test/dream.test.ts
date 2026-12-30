@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { openWeaveDb, type WeaveEnv } from "../src/store/db";
 import { ensureSchema } from "../src/store/migrate";
-import { getLinks, getMemory, insertMemory, listMemory, newId, restoreMemory } from "../src/store/dao";
+import { getLinks, getStoredMemory, getMemory, insertMemory, listMemory, newId, restoreMemory } from "../src/store/dao";
 import {
   acquireDreamLease,
   consolidateNow,
@@ -304,7 +304,8 @@ describe("user 层不折叠，project 层按整个休眠项目折叠", () => {
       const row = service.undoList().find(u => u.action === "dream.merge" && u.target === fold.topicId)!;
       env.db.exec(sql);
       expect(await service.undo(row.id, "human")).toMatchObject({ ok: false, code: "E_CAS" });
-      expect(getMemory(env, fold.topicId)?.status).toBe("active");
+      expect(getStoredMemory(env, fold.topicId)?.status).toBe("active");
+      expect(getMemory(env, fold.topicId)).toBeNull();
       for (const id of fold.memberIds) expect(getMemory(env, id)?.status).toBe("archived");
     } finally {
       service.stopMirror(false);
@@ -323,7 +324,8 @@ describe("user 层不折叠，project 层按整个休眠项目折叠", () => {
     expect(row).toBeDefined();
     const un = await service.undo(row!.id, "human");
     expect(un.ok).toBe(true);
-    expect(getMemory(env, fold.topicId)?.status).toBe("archived");
+    expect(getStoredMemory(env, fold.topicId)?.status).toBe("archived");
+    expect(getMemory(env, fold.topicId)).toBeNull();
     expect(getMemory(env, "h1")?.status).toBe("active");
     expect(getMemory(env, "h2")?.status).toBe("active");
     service.stopMirror(false);

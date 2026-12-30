@@ -5,7 +5,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invokeRpc } from "../src/host/rpc";
 
 import plugin, { openService } from "../src/host/index";
 import type { WeaveService } from "../src/host/service";
@@ -78,12 +79,62 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+type Message = { content: { text: string }[] };
+async function ordinary(id: string, turn = 1, previous: Message[] = [], step = 1, project?: string) {
+  const messages = [...previous, { role: "user", content: [{ type: "text", text: "请计算 17 加 25" }] }];
+  const out = await preStepHandler!({ agent: { session: { id, project } }, messages, turn, step },
+    () => ({ kind: "enter", messages })) as { messages: Message[] };
+  return { messages: out.messages, text: out.messages.flatMap(m => m.content.map(c => c.text)).join("\n") };
+}
+
+it("普通全局首轮的画像正文和摘要都只取全局来源", async () => {
+  plugin.apply(makeCtx(), { dataDir: dir });
+  const s = plugin.runtime()!.service;
+  await invokeRpc(s, "settings/update", { patch: { profile: { enabled: true, injectToS2: true } } });
+  expect((await s.remember({ level: "project", project: "Atlas", content: "我喜欢用紫色表格记录进度" }, "human")).ok).toBe(true);
+  expect((await ordinary("empty")).text).not.toContain("我对你的理解");
+  expect((await s.remember({ level: "user", content: "我喜欢用简短句子交流" }, "human")).ok).toBe(true);
+  const first = await ordinary("global");
+  expect(first.text.split("我对你的理解")[1]).toContain("简短句子");
+  expect(first.text).not.toContain("紫色表格");
+  expect((await ordinary("global", 2)).text).not.toContain("我对你的理解");
+  expect((await ordinary("other", 1, [], 1, "Nova")).text).not.toContain("我对你的理解");
+});
+
+it("RPC 会话覆盖只在当前会话普通消息生效，重入、清除、禁用与到期不残留", async () => {
+  await service.updatePersona({ stance: "冻结全局", character: "公共性格" }, "human");
+  plugin.apply(makeCtx(), { dataDir: dir });
+  const s = plugin.runtime()!.service;
+  await vi.waitFor(() => expect(sections.get("deployment:persona-prefix")).toContain("冻结全局"));
+  const save = () => invokeRpc(s, "persona/setSessionPersona", { sessionId: "A", overrides: { stance: "单会话立场", selfName: "小杉", character: "公共性格" } });
+  await ordinary("A");
+  expect(await save()).toMatchObject({ ok: true });
+  const a = await ordinary("A", 2);
+  expect(a.text).toContain("小杉");
+  expect(a.text).not.toContain("公共性格");
+  expect((await ordinary("A", 2, a.messages, 2)).text.match(/单会话立场/g)).toHaveLength(1);
+  expect((await ordinary("B", 1, a.messages)).text).not.toContain("小杉");
+  expect([...sections.values()].join("")).not.toContain("小杉");
+  await invokeRpc(s, "persona/clearSessionPersona", { sessionId: "A" });
+  expect((await ordinary("A", 3, a.messages)).text).not.toContain("小杉");
+  await save();
+  const expiresAt = s.resolveSessionPersona("A").expiresAt!;
+  await invokeRpc(s, "settings/update", { patch: { multiPersona: { enabled: false } } });
+  expect((await ordinary("A", 4, a.messages)).text).not.toContain("小杉");
+  await invokeRpc(s, "settings/update", { patch: { multiPersona: { enabled: true } } });
+  expect((await ordinary("A", 5)).text).toContain("小杉");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(expiresAt);
+  try {
+    expect((await ordinary("A", 6, a.messages)).text).not.toContain("小杉");
+  } finally { clock.mockRestore(); }
+});
+
 describe("freeze：会话内冻结、reload 解冻（/ I4）", () => {
   it("agent/pre-step waterfall 首轮注入 S2，后续 turn 注入 S3", async () => {
     plugin.apply(makeCtx(), { dataDir: dir });
     const activeService = plugin.runtime()?.service;
     expect(activeService).toBeDefined();
-    const firstWrite = await activeService!.remember({ level: "user", content: "snapshot memory content" }, "human");
+    const firstWrite = await activeService!.remember({ level: "user", content: "snapshot memory content" }, "human", { searchTerms: ["preference"] });
     expect(firstWrite.ok).toBe(true);
     const handler = preStepHandler;
     expect(handler).toBeTypeOf("function");

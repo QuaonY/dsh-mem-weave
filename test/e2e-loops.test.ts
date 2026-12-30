@@ -269,7 +269,8 @@ describe("闭环 12：多人格开关当轮生效（收尾）", () => {
   it("settings/update 打开后立刻能写会话覆盖，关掉后合并回全局", async () => {
     const sid = "e2e-mp-1";
 
-    // 默认关闭：写覆盖被拒绝（旧实现只提示，不说为什么）
+    expect(service.config.multiPersona?.enabled).toBe(true);
+    await human("settings/update", { patch: { multiPersona: { enabled: false } } });
     const denied = await human("persona/setSessionPersona", { sessionId: sid, overrides: { selfName: "小织" } });
     expect(denied.ok).toBe(false);
 

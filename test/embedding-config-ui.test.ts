@@ -93,6 +93,17 @@ describe("向量检索的配置入口", () => {
     expect(getVectorBackend(env)).toBe("builtin");
   });
 
+  it('向量开关写盘失败不冒充保存成功，恢复写权限后可重试', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const path = join(tmpDir, 'settings.json');
+    mkdirSync(path);
+    const apply = () => invokeRpc(svc, 'embedding/configure', { enabled: false });
+    expect(await apply()).toMatchObject({ ok: true, persisted: false });
+    rmSync(path, { recursive: true });
+    expect(await apply()).toMatchObject({ ok: true, persisted: true });
+    expect(JSON.parse(readFileSync(path, 'utf8')).embedding.enabled).toBe(false);
+  });
+
   afterEach(() => {
     globalThis.fetch = originalFetch;
     delete process.env.MEMWEAVE_EMBEDDING_DISCOVERY;
@@ -101,6 +112,28 @@ describe("向量检索的配置入口", () => {
     resetBackendDetection();
     env.db.close();
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("同地址省略模型沿用、清空重新挑选；密钥只在内存复用且不回显", async () => {
+    const calls = installFetch({ models: ["nomic-embed-text"] });
+    const apiKey = "session-only-test-key";
+    const apply = async (fields: Record<string, string>) => {
+      const result = await invokeRpc(svc, "embedding/configure", {
+        enabled: true, provider: "openai-compatible", baseUrl: "http://127.0.0.1:11434/v1", ...fields,
+      });
+      await svc.flushVectorWork();
+      expect(result).toMatchObject({ ok: true, persisted: true, apiKeySessionOnly: true });
+      expect(JSON.stringify([result, svc.status(), getVectorConfig(env)])).not.toContain(apiKey);
+      expect(savedSettings(tmpDir).embedding).not.toHaveProperty("apiKey");
+      expect(readFileSync(join(tmpDir, "settings.json"), "utf8")).not.toContain(apiKey);
+      return result;
+    };
+    await apply({ model: "old-model", apiKey });
+    expect(await apply({})).toMatchObject({ model: "old-model" });
+    expect(calls.some(c => c.url.endsWith("/models"))).toBe(false);
+    expect(await apply({ model: "", apiKey: "" })).toMatchObject({ model: "nomic-embed-text" });
+    expect(calls.filter(c => c.url.endsWith("/models"))).toHaveLength(1);
+    expect(savedSettings(tmpDir).embedding?.model).toBe("nomic-embed-text");
   });
 
   it("只填服务地址：自动挑模型、自动量维度，配置落库并写入 settings.json", async () => {

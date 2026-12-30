@@ -14,9 +14,9 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, unlinkSync, statSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
-import type { WeaveEnv } from "../store/db";
+import { copyFileSync, existsSync, readFileSync, writeFileSync, unlinkSync, statSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
+import { DB_FILE, openWeaveDb, type WeaveEnv } from "../store/db";
 import type { BackupOptions, BackupResult, BackupInfo, VerificationResult } from "./types";
 
 /** 旧格式（v1.x）：AES-256-CBC，仅用于读旧备份 */
@@ -214,7 +214,6 @@ export class BackupManager {
     this.env.db.exec(`VACUUM INTO '${filepath.replace(/'/g, "''")}'`);
 
     let finalPath = filepath;
-    let finalFilename = filename;
 
     // 2. 如果需要加密
     if (encrypt && encryptionKey) {
@@ -226,9 +225,13 @@ export class BackupManager {
       unlinkSync(filepath);
       
       finalPath = encryptedPath;
-      finalFilename = encryptedFilename;
     }
 
+    return this.registerSnapshot(finalPath, label, encrypt, timestamp);
+  }
+
+  registerSnapshot(finalPath: string, label?: string, encrypt = false, timestamp = Date.now()): BackupResult {
+    const finalFilename = basename(finalPath);
     // 3. 计算 SHA256（密文文件），校验和写到旁文件
     const sha256 = calculateSHA256(finalPath);
     const size = statSync(finalPath).size;
@@ -385,13 +388,53 @@ export class BackupManager {
 
     // 如果加密，先解密到临时文件
     if (isEncrypted && decryptionKey) {
-      const tempPath = row.filepath + ".tmp";
-      decryptFile(row.filepath, tempPath, decryptionKey);
+      const tempPath = row.filepath + "." + randomBytes(8).toString("hex") + ".tmp";
+      try {
+        decryptFile(row.filepath, tempPath, decryptionKey);
+      } catch (error) {
+        this.cleanupTempFile(tempPath);
+        throw error;
+      }
       return { tempPath, schemaVersion: row.schema_version };
     }
 
     // 未加密，直接返回路径
     return { tempPath: row.filepath, schemaVersion: row.schema_version };
+  }
+
+  /** 在独占队列中调用。快照里的目录早于快照自身，必须整体换成当前目录。 */
+  restoreWithCatalog(source: string, prepare: (env: WeaveEnv) => void): void {
+    const dir = mkdtempSync(join(this.env.dataDir, ".restore-"));
+    const file = join(dir, DB_FILE);
+    try {
+      copyFileSync(source, file);
+      const staged = openWeaveDb(dir);
+      try {
+        const { db } = staged;
+        if (!db.prepare("SELECT 1 FROM schema_version LIMIT 1").get()) throw new Error("Invalid backup database");
+        prepare(staged);
+        db.exec("DELETE FROM backups");
+        const insert = db.prepare(`INSERT INTO backups
+          (id, filename, filepath, size_bytes, sha256, schema_version, created_at, is_encrypted, label)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        for (const row of this.env.db.prepare("SELECT * FROM backups").iterate()) {
+          if (existsSync(String(row.filepath))) insert.run(row.id, row.filename, row.filepath, row.size_bytes,
+            row.sha256, row.schema_version, row.created_at, row.is_encrypted, row.label);
+        }
+        // 已删除的编号也不能复用，包括目录已清空的情况。
+        const seq = this.env.db.prepare("SELECT seq FROM sqlite_sequence WHERE name='backups'").get()?.seq;
+        if (typeof seq === "number") {
+          db.exec("DELETE FROM sqlite_sequence WHERE name='backups'");
+          db.prepare("INSERT INTO sqlite_sequence(name,seq) VALUES ('backups',?)").run(seq);
+        }
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        staged.close();
+      }
+      this.env.restoreFromBackup(file);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   /**
@@ -407,17 +450,21 @@ export class BackupManager {
    * 清理旧备份，保留最近 N 个
    */
   cleanupOldBackups(maxBackups: number): number {
-    const allBackups = this.listBackups();
-    
-    if (allBackups.length <= maxBackups) {
-      return 0;
-    }
-
-    const toDelete = allBackups.slice(maxBackups);
+    // 仅轮换本库创建的普通快照，安全点不占配额。按登记顺序避免同毫秒或时钟回拨误删新备份。
+    if (!Number.isSafeInteger(maxBackups) || maxBackups < 1) return 0;
+    const rows = this.env.db.prepare(`
+      SELECT id, filename, filepath FROM backups
+      WHERE COALESCE(label, '') NOT IN ('before-import', 'before-restore', 'before-reset', 'reset')
+      ORDER BY id DESC
+    `).all();
+    const toDelete = rows.filter(({ filename, filepath }) =>
+      typeof filename === 'string' && /^memweave\.db\.backup\.\d+(?:\.[\w-]+)?\.db(?:\.enc)?$/.test(filename)
+      && filepath === join(this.env.dataDir, 'backups', filename)
+    ).slice(maxBackups);
     let deleted = 0;
 
     for (const backup of toDelete) {
-      if (this.deleteBackup(backup.id)) {
+      if (this.deleteBackup(Number(backup.id))) {
         deleted++;
       }
     }

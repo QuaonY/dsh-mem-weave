@@ -6,7 +6,8 @@
  */
 
 import { createRequire } from "node:module";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdir, readFile, lstat } from "node:fs/promises";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { join } from "node:path";
 import type { WeaveEnv } from "./db";
 
@@ -53,6 +54,15 @@ const MAX_FRAME_SPANS = 64;
  * 单帧解压失败跳过该帧，不整体失败（宿主正写入的尾帧可能不完整）。
  */
 export function decodeZstdConcat(buf: Buffer, maxBytes = 8 * 1024 * 1024): string {
+  const decoder = decodeSteps(buf, maxBytes);
+  let step = decoder.next();
+  while (!step.done) step = decoder.next();
+  return step.value;
+}
+
+// 同步 API 与后台任务共用帧边界和坏帧容错；后台按时间片归还事件循环。
+function* decodeSteps(buf: Buffer, maxBytes = 8 * 1024 * 1024): Generator<void, string> {
+  let deadline = Date.now() + 8;
   if (!zstdAvailable()) return "";
   const fn = zstdFn as ZstdFn;
   const offsets: number[] = [];
@@ -77,6 +87,10 @@ export function decodeZstdConcat(buf: Buffer, maxBytes = 8 * 1024 * 1024): strin
     let decoded: string | null = null;
     // 先试到下一个魔数为止；解不开说明那个魔数可能是假的，并上下一段再试
     for (let spans = 0; spans < MAX_FRAME_SPANS && decoded === null; spans += 1) {
+      if (Date.now() >= deadline) {
+        yield;
+        deadline = Date.now() + 8;
+      }
       const end = next < offsets.length ? offsets[next] : buf.length;
       try {
         decoded = Buffer.from(fn(buf.subarray(start, end))).toString("utf8");
@@ -169,121 +183,147 @@ export interface QuoteSyncReport {
   skipped: number;
   pruned: number;
   rows: number;
+  reason?: "disabled" | "readonly" | "paused" | "lease" | "cancelled" | "source" | "zstd";
 }
 
 const SESSION_FILE_RE = /^session[^/\\]*\.jsonl\.zst(d)?$/i;
 const DAY_MS = 86400000;
 
-function listSessionFiles(sessionsDir: string): Array<{ ws: string; sid: string; path: string; mtime: number; size: number }> {
-  const out: Array<{ ws: string; sid: string; path: string; mtime: number; size: number }> = [];
-  let workspaces: string[];
-  try {
-    workspaces = readdirSync(sessionsDir);
-  } catch {
-    return out;
-  }
-  for (const ws of workspaces) {
-    let sids: string[];
+export function quoteDays(days: unknown): number {
+  if (typeof days !== "number" || !Number.isFinite(days)) return 90;
+  return Math.min(3650, Math.max(1, Math.round(days)));
+}
+
+interface TrackedFile {
+  path: string;
+  mtime: number;
+  size: number;
+  first_rowid: number | null;
+  rows: number;
+}
+
+/** 缺失可确认删除；权限/IO 错误不能当作空目录。 */
+async function* sessionFiles(root: string, report: QuoteSyncReport, active: () => boolean) {
+  async function entries(dir: string) {
+    if (!active()) return [];
     try {
-      sids = readdirSync(join(sessionsDir, ws));
-    } catch {
-      continue;
+      return await readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") report.reason = "source";
+      return [];
     }
-    for (const sid of sids) {
-      const dir = join(sessionsDir, ws, sid);
-      let names: string[];
-      try {
-        names = readdirSync(dir);
-      } catch {
-        continue;
-      }
-      for (const name of names) {
-        if (!SESSION_FILE_RE.test(name)) continue;
-        const path = join(dir, name);
+  }
+  for (const ws of await entries(root)) {
+    if (!active()) return;
+    if (!ws.isDirectory()) continue;
+    for (const sid of await entries(join(root, ws.name))) {
+      if (!active()) return;
+      if (!sid.isDirectory()) continue;
+      const dir = join(root, ws.name, sid.name);
+      for (const file of await entries(dir)) {
+        if (!active()) return;
+        if (!file.isFile() || !SESSION_FILE_RE.test(file.name)) continue;
+        const path = join(dir, file.name);
         try {
-          const st = statSync(path);
-          if (!st.isFile()) continue;
-          // 窗口外的文件也返回：已索引的走 prune 分支出清，未索引的直接忽略
-          out.push({ ws, sid, path, mtime: st.mtimeMs, size: st.size });
-        } catch {
-          // 文件消失等竞态：跳过
+          const st = await lstat(path);
+          if (st.isFile()) yield { ws: ws.name, sid: sid.name, path, mtime: st.mtimeMs, size: st.size };
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") report.reason = "source";
         }
       }
     }
   }
-  return out;
 }
 
-/**
- * 按文件 mtime 增量同步 session_fts。
- * mtime+size 未变 → 跳过；超出窗口 → 删行出索引；其余 → 重解重索（单文件全量替换）。
- */
+function removeFile(env: WeaveEnv, f: TrackedFile): void {
+  if (f.first_rowid !== null && f.rows > 0) {
+    env.db.prepare("DELETE FROM session_fts WHERE rowid BETWEEN ? AND ?").run(f.first_rowid, f.first_rowid + f.rows - 1);
+  }
+  env.db.prepare("DELETE FROM session_files WHERE path = ?").run(f.path);
+}
+
+/** 文件扫描和读盘不占写锁；只在单文件替换时进入写队列。 */
 export async function syncSessionIndex(
   env: WeaveEnv,
-  opts: { sessionsDir: string; indexDays?: number; now?: number },
+  opts: { sessionsDir: string; indexDays?: number; now?: number; active?: () => boolean },
 ): Promise<QuoteSyncReport> {
   const report: QuoteSyncReport = { available: zstdAvailable(), files: 0, indexed: 0, skipped: 0, pruned: 0, rows: 0 };
-  if (!report.available || env.readonly) return report;
-
-  const now = opts.now ?? Date.now();
-  const cutoff = now - (opts.indexDays ?? 90) * DAY_MS;
-  const files = listSessionFiles(opts.sessionsDir);
-  report.files = files.length;
-
-  for (const f of files) {
-    const tracked = env.db.prepare("SELECT mtime, size FROM session_files WHERE path = ?").get(f.path) as
-      | { mtime?: number; size?: number }
-      | undefined;
-
-    if (f.mtime < cutoff) {
-      if (tracked) {
-        await env.withWrite(() => {
-          env.db.prepare("DELETE FROM session_fts WHERE session_id = ?").run(f.sid);
-          env.db.prepare("DELETE FROM session_files WHERE path = ?").run(f.path);
-        });
-        report.pruned += 1;
+  const active = () => {
+    if (!env.readonly && (opts.active?.() ?? true)) return true;
+    report.reason = env.readonly ? "readonly" : "cancelled";
+    return false;
+  };
+  if (!report.available || !active()) return report;
+  const cutoff = (opts.now ?? Date.now()) - quoteDays(opts.indexDays) * DAY_MS;
+  const tracked = env.db.prepare("SELECT path, mtime, size, first_rowid, rows FROM session_files").all() as unknown as TrackedFile[];
+  const pending = new Map(tracked.map(f => [f.path, f]));
+  // 旧版按 sid 覆盖，无法反推文件归属，首次同步清掉旧 FTS（含历史孤行）。
+  if (tracked.some(f => f.first_rowid === null) || (!tracked.length && env.db.prepare("SELECT 1 FROM session_fts LIMIT 1").get())) {
+    await env.withWrite(() => {
+      if (active()) env.db.exec("DELETE FROM session_fts; DELETE FROM session_files");
+    });
+    pending.clear();
+  }
+  for await (const f of sessionFiles(opts.sessionsDir, report, active)) {
+    if (!active()) return report;
+    report.files++;
+    const previous = pending.get(f.path);
+    if (f.mtime < cutoff) continue;
+    pending.delete(f.path);
+    if (previous && previous.mtime === f.mtime && previous.size === f.size) {
+      report.skipped++;
+      continue;
+    }
+    let jsonl: string;
+    try {
+      const bytes = await readFile(f.path);
+      if (!active()) return report;
+      const decoder = decodeSteps(bytes);
+      let step = decoder.next();
+      while (!step.done) {
+        await yieldTurn();
+        if (!active()) return report;
+        step = decoder.next();
       }
-      continue;
-    }
-    if (tracked && tracked.mtime === f.mtime && tracked.size === f.size) {
-      report.skipped += 1;
-      continue;
-    }
-
-    let jsonl = "";
-    try {
-      jsonl = decodeZstdConcat(readFileSync(f.path));
+      jsonl = step.value;
     } catch {
+      report.reason = "source";
       continue;
     }
+    await yieldTurn();
+    if (!active()) return report;
     const rows = extractSessionRows(jsonl);
-    // 头行里的 session id 优先，目录名兜底
     let sid = f.sid;
-    const head = jsonl.split("\n", 1)[0] ?? "";
     try {
-      const h = JSON.parse(head) as Record<string, unknown>;
+      const h = JSON.parse(jsonl.split("\n", 1)[0]) as Record<string, unknown>;
       if (h && typeof h.id === "string" && h.id.length > 0) sid = h.id;
     } catch {
       // 无头行：用目录名
     }
-
     await env.withWrite(() => {
-      env.db.prepare("DELETE FROM session_fts WHERE session_id = ?").run(sid);
-      const ins = env.db.prepare(
-        "INSERT INTO session_fts (workspace, session_id, seq, role, text) VALUES (?, ?, ?, ?, ?)",
-      );
-      for (const r of rows) ins.run(f.ws, sid, r.seq, r.role, r.text);
-      env.db
-        .prepare(
-          "INSERT INTO session_files (path, workspace, session_id, mtime, size, rows, indexed_at)" +
-            " VALUES (?, ?, ?, ?, ?, ?, ?)" +
-            " ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, size = excluded.size," +
-            " rows = excluded.rows, session_id = excluded.session_id, indexed_at = excluded.indexed_at",
-        )
-        .run(f.path, f.ws, sid, f.mtime, f.size, rows.length, Date.now());
+      if (!active()) return;
+      if (previous) removeFile(env, previous);
+      const ins = env.db.prepare("INSERT INTO session_fts (workspace, session_id, seq, role, text) VALUES (?, ?, ?, ?, ?)");
+      let first = 0;
+      for (const r of rows) {
+        const result = ins.run(f.ws, sid, r.seq, r.role, r.text);
+        if (!first) first = Number(result.lastInsertRowid);
+      }
+      env.db.prepare("INSERT INTO session_files (path, workspace, session_id, mtime, size, rows, indexed_at, first_rowid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(f.path, f.ws, sid, f.mtime, f.size, rows.length, Date.now(), first);
+      report.indexed++;
+      report.rows += rows.length;
     });
-    report.indexed += 1;
-    report.rows += rows.length;
+  }
+  for (const old of pending.values()) {
+    if (!active()) break;
+    if (report.reason === "source" && old.mtime >= cutoff) continue;
+    await env.withWrite(() => {
+      if (!active()) return;
+      removeFile(env, old);
+      report.pruned++;
+    });
+    if (report.pruned % 16 === 0) await yieldTurn();
   }
   return report;
 }
@@ -296,18 +336,25 @@ export interface QuoteHit {
   text: string;
 }
 
-const WORD_RE = /[\p{L}\p{N}_]+/gu;
+// 保留标识符内部的符号；句末标点仍分词，% 和 _ 在首尾也按字面量查询。
+const WORD_RE = /[\p{L}\p{N}_%]+(?:[!#$&*+./:=?@\\^|~-]+[\p{L}\p{N}_%]+)*/gu;
+const PLAIN_WORD = /^[\p{L}\p{N}]+$/u;
 
 function termsOf(query: string): string[] {
-  const m = query.match(WORD_RE);
-  return m ? [...new Set(m)].slice(0, 8) : [];
+  const words = query.match(WORD_RE) ?? [];
+  return [...new Set(words.filter(t => /[\p{L}\p{N}]/u.test(t)))].slice(0, 8);
 }
 
 /**
  * FTS 前缀查 + LIKE 子串兜底（unicode61 对中文整段切一词，"价格" 这类后缀词只能靠 LIKE）。
  * 参数全部走绑定，天然免注入。
  */
-export function queryQuotes(env: WeaveEnv, query: string, limit = 3): QuoteHit[] {
+export function queryQuotes(env: WeaveEnv, query: string, limit = 3, opts: { indexDays?: number; now?: number; sessionsDir?: string } = {}): QuoteHit[] {
+  const cutoff = (opts.now ?? Date.now()) - quoteDays(opts.indexDays) * DAY_MS;
+  const prefix = opts.sessionsDir ? join(opts.sessionsDir, "./") : "";
+  const select = "SELECT session_fts.session_id, seq, text FROM session_fts JOIN session_files f" +
+    " ON session_fts.rowid BETWEEN f.first_rowid AND f.first_rowid + f.rows - 1" +
+    " WHERE f.mtime >= ? AND instr(f.path, ?) = 1 AND ";
   const terms = termsOf(query);
   if (terms.length === 0) return [];
   const toHit = (r: Record<string, unknown>): QuoteHit => ({
@@ -316,23 +363,29 @@ export function queryQuotes(env: WeaveEnv, query: string, limit = 3): QuoteHit[]
     text: String(r.text ?? ""),
   });
 
-  try {
-    const expr = terms.map((t) => " \"" + t + "\"*").join(" OR");
-    const rows = env.db
-      .prepare("SELECT session_id, seq, text FROM session_fts WHERE session_fts MATCH ? ORDER BY seq LIMIT " + limit)
-      .all(expr.trim()) as Array<Record<string, unknown>>;
-    if (rows.length > 0) return rows.map(toHit);
-  } catch {
-    // 表不存在 / 表达式问题：落 LIKE 兜底
+  // unicode61 会丢掉标识符中的分隔符，即便加引号也无法区分 foo%bar 和 foo bar。
+  // 混合查询用同一组字面量条件，避免 FTS 提前返回或在 LIMIT 前挤掉真命中。
+  const plain = terms.every(t => PLAIN_WORD.test(t));
+  if (plain) {
+    try {
+      const expr = terms.map(t => `"${t}"*`).join(" OR ");
+      const rows = env.db
+        .prepare(select + "session_fts MATCH ? ORDER BY seq LIMIT ?")
+        .all(cutoff, prefix, expr, limit) as Array<Record<string, unknown>>;
+      if (rows.length > 0) return rows.map(toHit);
+    } catch {
+      // 表不存在 / 表达式问题：落 LIKE 兜底
+    }
   }
 
-  const likes = terms.filter((t) => t.length >= 2).slice(0, 4);
+  const likes = plain ? terms.filter(t => t.length >= 2).slice(0, 4) : terms;
   if (likes.length === 0) return [];
-  const where = likes.map(() => "text LIKE ?").join(" OR ");
+  const where = likes.map(() => "text LIKE ? ESCAPE '!'").join(" OR ");
+  const patterns = likes.map((t) => "%" + t.replace(/[!_%]/g, "!$&") + "%");
   try {
     const rows = env.db
-      .prepare("SELECT session_id, seq, text FROM session_fts WHERE " + where + " LIMIT " + limit)
-      .all(...likes.map((t) => "%" + t + "%")) as Array<Record<string, unknown>>;
+      .prepare(select + "(" + where + ") LIMIT ?")
+      .all(cutoff, prefix, ...patterns, limit) as Array<Record<string, unknown>>;
     return rows.map(toHit);
   } catch {
     return [];

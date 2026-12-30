@@ -6,7 +6,8 @@ import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invokeRpc } from "../src/host/rpc";
 
 import { openWeaveDb, type WeaveEnv } from "../src/store/db";
 import { ensureSchema } from "../src/store/migrate";
@@ -205,9 +206,148 @@ describe("查询：FTS 前缀 + LIKE 子串兜底", () => {
     expect(bySuffix[0].sessionId).toBe("sess-q");
   });
 
+  it.each(["_", "%"])("LIKE 兜底把 %s 视为字面量", async (symbol) => {
+    writeSession("ws", "literal", [userLine(1, "prefix50X") + "\n", userLine(2, `prefix50${symbol}`)]);
+    await syncSessionIndex(env, { sessionsDir });
+    expect(queryQuotes(env, `50${symbol}`).map(hit => hit.seq)).toEqual([2]);
+  });
+
+  it.each(["%", "_", "!", "-", ".", "+", "/", "@", "#"])('标识符 foo%sbar 不拆词，也不匹配其他分隔符', async (symbol) => {
+    const id = `foo${symbol}bar`;
+    const texts = ["foo", "bar", "foo bar", "fooXbar", `prefix${id}`, id];
+    writeSession("ws", "literal", texts.map((text, i) => userLine(i + 1, text) + "\n"));
+    await syncSessionIndex(env, { sessionsDir });
+    expect(queryQuotes(env, id, 2).map(hit => hit.seq)).toEqual([5, 6]);
+    expect(queryQuotes(env, `${id}missing`)).toEqual([]);
+  });
+
+  it("普通关键词保留前缀 OR，混合查询不拆标识符", async () => {
+    writeSession("ws", "mixed", [userLine(1, "foo") + "\n", userLine(2, "alphaBeta") + "\n", userLine(3, "foo%bar")]);
+    await syncSessionIndex(env, { sessionsDir });
+    expect(queryQuotes(env, "foo，alpha").map(hit => hit.seq)).toEqual([1, 2, 3]);
+    expect(queryQuotes(env, "foo%bar alpha").map(hit => hit.seq)).toEqual([2, 3]);
+  });
+
   it("FTS 特殊字符不炸、空词返回空", () => {
     expect(queryQuotes(env, ' " OR NOT * ')).toEqual([]);
     expect(queryQuotes(env, "")).toEqual([]);
+  });
+});
+
+describe("原文保留与同步入口", () => {
+  function service() {
+    const cfg = defaultConfig(join(dir, "memweave"));
+    cfg.quote = { enabled: true, sessionsDir, indexDays: 90 };
+    return new WeaveService(env, cfg);
+  }
+
+  it("头部 ID 相同的两个分片独立；删除单文件及整目录均出清", async () => {
+    const header = '{"id":"real"}\n';
+    const file = writeSession("ws", "folder", [header, userLine(1, "alpha")]);
+    writeFileSync(join(sessionsDir, "ws", "folder", "session2.jsonl.zst"), compressFrames([header, userLine(2, "beta")]));
+    const svc = service();
+    expect((await svc.refreshQuoteIndex()).indexed).toBe(2);
+    rmSync(file);
+    expect(await svc.refreshQuoteIndex()).toMatchObject({ pruned: 1, skipped: 1 });
+    expect(svc.quoteLookup("alpha")).toEqual([]);
+    expect(svc.quoteLookup("beta")[0].sessionId).toBe("real");
+    rmSync(sessionsDir, { recursive: true });
+    expect((await svc.refreshQuoteIndex()).pruned).toBe(1);
+    expect(env.db.prepare("SELECT * FROM session_fts").all()).toEqual([]);
+  });
+
+  it("服务查询按当前原文目录和保留期过滤普通词与标识符", async () => {
+    writeSession("ws", "scoped", [userLine(1, "alpha foo%bar")], Date.now() - 2 * 86400000);
+    const svc = service();
+    await svc.refreshQuoteIndex();
+    for (const query of ["alpha", "foo%bar"]) {
+      svc.config.quote.sessionsDir = sessionsDir;
+      svc.config.quote.indexDays = 90;
+      expect(svc.quoteLookup(query)).toHaveLength(1);
+      svc.config.quote.sessionsDir = join(dir, "session");
+      expect(svc.quoteLookup(query)).toEqual([]);
+      svc.config.quote.sessionsDir = sessionsDir;
+      svc.config.quote.indexDays = 1;
+      expect(svc.quoteLookup(query)).toEqual([]);
+    }
+  });
+
+  it("收窄保留期后无需同步即可屏蔽 FTS 和 LIKE，随后物理清理", async () => {
+    writeSession("ws", "folder", ['{"id":"real"}\n', userLine(1, "alpha 前文尾词")], Date.now() - 2 * 86400000);
+    const svc = service();
+    await svc.refreshQuoteIndex();
+    expect(svc.quoteLookup("尾词")).toHaveLength(1);
+    svc.config.quote.indexDays = 1;
+    expect(svc.quoteLookup("alpha")).toEqual([]);
+    expect(svc.quoteLookup("尾词")).toEqual([]);
+    expect((await svc.refreshQuoteIndex()).pruned).toBe(1);
+    expect(env.db.prepare("SELECT * FROM session_fts").all()).toEqual([]);
+  });
+
+  it("自动首轮无需工具，手动只返回统计，定时器停止后不再同步", async () => {
+    writeSession("ws", "auto", [userLine(1, "localonly")]);
+    const svc = service();
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] });
+    const refresh = vi.spyOn(svc, "refreshQuoteIndex");
+    const stop = svc.startQuoteSync();
+    try {
+      vi.advanceTimersByTime(3000);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      await refresh.mock.results[0].value;
+      expect(svc.quoteLookup("localonly")).toHaveLength(1);
+      expect(await invokeRpc(svc, "quote/sync", {}, "agent")).toMatchObject({ code: "E_PERM" });
+      const result = await invokeRpc(svc, "quote/sync", {}, "human");
+      expect(result).toMatchObject({ ok: true, skipped: 1 });
+      expect(JSON.stringify(result)).not.toContain("localonly");
+      stop();
+      vi.advanceTimersByTime(120000);
+      expect(refresh).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("同实例立即重启：旧扫描保持取消，旧 stop 不影响新定时器", async () => {
+    writeSession("ws", "restart", [userLine(1, "restartable")]);
+    const svc = service();
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] });
+    const stop = svc.startQuoteSync();
+    const old = svc.refreshQuoteIndex();
+    stop();
+    const stopNew = svc.startQuoteSync();
+    try {
+      stop();
+      const refresh = vi.spyOn(svc, "refreshQuoteIndex");
+      vi.advanceTimersByTime(3000);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      const current = refresh.mock.results[0].value;
+      expect(current).not.toBe(old);
+      expect((await old).reason).toBe("cancelled");
+      expect((await current).indexed).toBe(1);
+      expect(svc.quoteLookup("restartable")).toHaveLength(1);
+    } finally {
+      stopNew();
+      vi.useRealTimers();
+    }
+  });
+
+  it("暂停、只读、无租约、扫描中卸载均不写；并发请求共用一次扫描", async () => {
+    writeSession("ws", "blocked", [userLine(1, "blocked")]);
+    const svc = service();
+    svc.paused = true;
+    expect((await svc.refreshQuoteIndex()).reason).toBe("paused");
+    svc.paused = false;
+    const readonly = new WeaveService({ ...env, readonly: true }, svc.config);
+    expect((await readonly.refreshQuoteIndex()).reason).toBe("readonly");
+    vi.spyOn(svc, "canRunBackground").mockReturnValueOnce(false);
+    expect((await svc.refreshQuoteIndex()).reason).toBe("lease");
+    const stop = svc.startQuoteSync();
+    const job = svc.refreshQuoteIndex();
+    expect(svc.refreshQuoteIndex()).toBe(job);
+    stop();
+    expect((await job).reason).toBe("cancelled");
+    expect(env.db.prepare("SELECT * FROM session_files").all()).toEqual([]);
   });
 });
 
@@ -215,6 +355,7 @@ describe("服务接线（降级分支）", () => {
   it("enabled=false 时 quoteLookup 恒空，refresh 不建索引", async () => {
     writeSession("--D-DSH--", "sess-s", [userLine(1, "内容") + "\n"]);
     const cfg = defaultConfig(join(dir, "memweave"));
+    cfg.quote.enabled = false;
     cfg.quote.sessionsDir = sessionsDir;
     const svc = new WeaveService(env, cfg);
     expect(svc.quoteLookup("内容")).toEqual([]);

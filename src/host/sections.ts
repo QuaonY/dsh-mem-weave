@@ -116,10 +116,11 @@ export async function waitFor<T>(
   probe: () => T | undefined,
   timeoutMs = 60000,
   stepMs = 250,
+  signal?: AbortSignal,
 ): Promise<T | null> {
   const start = Date.now();
   let warned = false;
-  for (;;) {
+  while (!signal?.aborted) {
     let value: T | undefined;
     try {
       value = probe();
@@ -134,6 +135,16 @@ export async function waitFor<T>(
       console.warn("systemPrompt service not ready after 20s, will retry until 60s");
     }
     if (elapsed >= timeoutMs) return null;
-    await new Promise((r) => setTimeout(r, stepMs));
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.min(stepMs, timeoutMs - elapsed));
+      signal?.addEventListener("abort", done, { once: true });
+      if (signal?.aborted) done();
+    });
   }
+  return null;
 }

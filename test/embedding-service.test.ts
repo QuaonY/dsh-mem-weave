@@ -230,6 +230,23 @@ describe("宿主 embedding 接线", () => {
     expect(svc.status().vectorStats).toMatchObject({ pending: 0, failed: 0, totalActive: 2 });
   });
 
+  it.each([
+    ["local-model", "文档如何归档？", ["文档如何归档？", "文档归档"]],
+    ["local-model", "文档不归档的原因是什么？", ["文档不归档的原因是什么？"]],
+    ["local-model", "编号18的文档如何归档？", ["编号18的文档如何归档？"]],
+    ["openai-compatible", "文档如何归档？", ["文档如何归档？"]],
+  ] as const)("%s 空命中只补查安全问句 %s", async (provider, query, expected) => {
+    svc.configureEmbedding(embeddingConfig());
+    const calls: string[] = [];
+    const original = getEmbeddingProvider()!;
+    setEmbeddingProvider({ ...original, provider, model: "bge-small-zh-v1.5", async generate(text) {
+      calls.push(text);
+      return new Float32Array(original.dimensions).fill(1);
+    } });
+    expect(await svc.recallAsync(query)).toEqual([]);
+    expect(calls).toEqual(expected);
+  });
+
   it("recallAsync 走语义路：查询词不在任何正文里，命中只能来自向量", async () => {
     const cat = createEntry("用户喜欢猫，家里有一只橘猫");
     const dog = createEntry("用户养了两只狗，每天遛狗");

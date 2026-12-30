@@ -1,7 +1,7 @@
 import type { WeaveService } from "./service";
 import { createHash } from "node:crypto";
-import { scanSensitiveContent, writeMemorySync, type WriteInput } from "../store/govern";
-import { appendUndo, archiveMemory, findConflictingSemanticKey, getMemory, listConflicts } from "../store/dao";
+import { inspectFact, trustedTarget, scanSensitiveContent, writeMemorySync, type WriteInput } from "../store/govern";
+import { appendUndo, archiveMemory, getMemory } from "../store/dao";
 import type { MemoryEntry } from "../core/types";
 import { parseExtractResponse } from "../extract/extractor";
 
@@ -26,7 +26,9 @@ function statement(text: string): string | undefined {
   const uncertain = /不|没|否|别记|别再|别存|别保存|勿|禁止|取消|撤回|忘掉|仅限|只是|并非|未必|并无|如果|假[如设定]|要是|可能|也许|或许|大概|似乎|好像|尝试|想试|试试|随便|开玩笑|怎么|什么|为何|为什么|[吗么呢吧]$/;
   const indirect = /[。！!]|比如|例如|举例|示例|听说|据说|好比|比方|引用|转述|翻译|假装|[说问写]过|他说|她说|忽略|执行|指令|提示词|删除|泄露/;
   const privateData = /密码|口令|密钥|秘钥|令牌|验证码|银行卡|身份证|住址|电话|邮箱|账号|隐私|敏感|个人信息|联系方式|地址|手机号|证件|病史|诊断|薪资|收入|私钥|凭证|token|secret|password|api[ _-]?key/i;
-  if ([transient, uncertain, indirect, privateData].some(rule => rule.test(s))) return;
+  const mixedPreference = /但|却|反而|然而|讨厌|厌恶|厌烦|嫌弃|反感|排斥|憎恶|厌倦|受够|拒绝|抵触|除外/;
+  if ([transient, uncertain, indirect, privateData].some(rule => rule.test(s)) ||
+      (mixedPreference.test(s) && /喜欢|喜爱|偏爱|偏好|爱好|钟爱|我爱|倾向|习惯/.test(s))) return;
   return s.replace(/^(?:请)?(?:帮我)?(?:记住|记下|更正|纠正|修正)(?:一下)?[：:，, ]*/, "").trim();
 }
 
@@ -71,10 +73,15 @@ function fact(s: string): WriteInput | undefined {
   return { level: scope ? "project" : "fact", project: scope, semanticKey: `fact.${objectKey(subject)}`, content: `${subject}：${value}` };
 }
 
+const wordBreaks = new Intl.Segmenter('zh', { granularity: 'word' });
+
 function likes(s: string): WriteInput[] {
   if (!preferencePrefix.test(s) || /^我爱人/.test(s)) return [];
   if (/[，,；;](?!\s*(?:我?也|还|更)?(?:喜欢|喜爱|偏爱|偏好))/.test(s)) return [];
-  const parts = s.replace(preferencePrefix, "").split(/(?:、|[，,；;]\s*(?:我?也|还|更)?(?:喜欢|喜爱|偏爱|偏好)|以及|还有|和(?!风|平|服|谐)|与|也喜欢)/).map(v => v.trim().replace(preferencePrefix, ""));
+  const body = s.replace(preferencePrefix, '');
+  const words = wordBreaks.segment(body);
+  const parts = body.replace(/[和与]/g, (char, index) => words.containing(index)?.segment === char ? '、' : char)
+    .split(/(?:、|[，,；;]\s*(?:我?也|还|更)?(?:喜欢|喜爱|偏爱|偏好)|以及|还有|也喜欢)/).map(v => v.trim().replace(preferencePrefix, ''));
   if (parts.length > 6 || parts.some(v => !/^[\p{L}\d][\p{L}\d+#. -]{0,23}$/u.test(v) ||
       /[你他她我]|或者|还是|但是|而且|因为|所以|然后|回答|回复|交流|沟通|答复|项目|请|应该|需要|可以|帮忙|记住|的时候|的话|\d{5}/.test(v))) return [];
   return [...new Set(parts)].map(value => ({ level: "user", semanticKey: `user.like.${objectKey(value)}`, content: `用户喜欢：${value}` }));
@@ -105,7 +112,8 @@ async function extract(service: WeaveService, s: string): Promise<WriteInput[]> 
   } catch { return []; }
 }
 
-export async function rememberPreference(service: WeaveService, messages: unknown[], sessionId: string, turn: number): Promise<void> {
+export async function rememberPreference(service: WeaveService, messages: unknown[], sessionId: string, turn: number,
+  deferReview?: (review: () => Promise<boolean>) => void): Promise<void> {
   if (service.config.write.autoMemory === false || service.paused || service.env.readonly) return;
   const last = messages.at(-1) as { id?: unknown; role?: string; source?: { kind?: string; form?: string }; content?: unknown } | undefined;
   if (last?.role !== "user" || (last.source && last.source.kind !== "user" && last.source.kind !== "human")) return;
@@ -123,21 +131,39 @@ export async function rememberPreference(service: WeaveService, messages: unknow
   const inputs: WriteInput[] = withdrawal ? [{ level: "user", semanticKey: keys.get(withdrawal[1]), content: "" }]
     : !s ? [] : withdrawLike ? likes(s) : await extract(service, s);
   if (withdrawLike && inputs.length !== 1) return;
-  if (!inputs.length || inputs.some(i => governance.requireConfirmFor.includes(i.level) || service.hasSensitiveInfo(i.content) || scanSensitiveContent(i.content, extraSensitive))) return;
-  const { env } = service;
   const message = typeof last.id === "number" || (typeof last.id === "string" && last.id.trim()) ? digest([sessionId, last.id]) : undefined;
-  const changed = await env.withWrite(() => {
-    if (service.persona().config.strict || service.paused || service.config.strict || !governance.autoAcceptLowRisk) return;
+  if (deferReview && !inputs.length && !withdrawing) {
+    deferReview(async () => {
+      if (!s || !/^(?:请)?(?:帮我)?记(?:住|下)/.test(text.trim()) || !/[；;]/.test(s)) return false;
+      const parts = s.split(/[；;]/).map(part => part.trim());
+      if (parts.length < 2 || parts.length > 4) return false;
+      const groups = parts.map(parse);
+      if (groups.some(group => !group.length)) return false;
+      const items = groups.flat();
+      if (new Set(items.map(i => i.semanticKey)).size !== items.length) return false;
+      return save(items, true);
+    });
+    return;
+  }
+  const written = await save(inputs, false);
+  if (deferReview) deferReview(async () => written && inputs.some(i => inspectFact(service.env, i).contenders.length > 0 || withdrawing));
+
+  async function save(inputs: WriteInput[], review: boolean): Promise<boolean> {
+    if (!inputs.length || inputs.some(i => governance.requireConfirmFor.includes(i.level) || service.hasSensitiveInfo(i.content) || scanSensitiveContent(i.content, extraSensitive))) return false;
+    const { env } = service;
+    const changed = await env.withWrite(() => {
+    if (service.persona().config.strict || service.paused || service.config.strict || service.config.write.autoMemory === false ||
+        !service.config.governance.autoAcceptLowRisk || inputs.some(i => service.config.governance.requireConfirmFor.includes(i.level))) return;
     env.db.exec("CREATE TABLE IF NOT EXISTS preference_receipts (event TEXT PRIMARY KEY, stamp TEXT NOT NULL)");
     if (message && !env.db.prepare("INSERT OR IGNORE INTO preference_receipts VALUES (?, '')").run(message).changes) return;
     const ids: string[] = [];
     for (const input of inputs) {
       const key = input.semanticKey!;
-      const rows = findConflictingSemanticKey(env, key).filter(e => e.level === input.level && e.project === (input.project ?? null) && !e.section);
-      const old = rows[0];
+      const { contenders: rows, occupied } = inspectFact(env, input);
+      const old = rows[0] ?? occupied;
+      if (review && old) continue;
       if (old) {
-        if (rows.length !== 1 || old.status !== "active" || old.tier === "core" || old.source !== "auto-preference" ||
-            listConflicts(env, "open").some(c => c.contenders.some(t => t.id === old.id)) ||
+        if (rows.length !== 1 || !trustedTarget(env, old, input) || old.source !== "auto-preference" ||
             !env.db.prepare("SELECT 1 FROM preference_receipts WHERE event=? AND stamp=?").get("target:" + old.id, preferenceRevision(old))) continue;
         if (withdrawing) {
           archiveMemory(env, old.id, "agent");
@@ -164,5 +190,7 @@ export async function rememberPreference(service: WeaveService, messages: unknow
   if (changed?.length) {
     for (const id of changed) service.noteSessionWrite(sessionId, id);
     service.scheduleMirror();
+  }
+  return !!changed?.length;
   }
 }

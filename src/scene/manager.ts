@@ -1,3 +1,5 @@
+import { sourceRef, currentSources, eligible, conflictSet } from '../store/derived';
+import type { WeaveEnv } from '../store/db';
 /**
  * 忆织 MemWeave —— 场景块管理器
  * 核心接口：聚合场景、召回场景、管理生命周期。
@@ -18,7 +20,7 @@ export class SceneManager {
   private storage: SceneStorage;
   private aggregator: SceneAggregator;
 
-  constructor(dataDir: string, config: SceneAggregationConfig) {
+  constructor(dataDir: string, config: SceneAggregationConfig, private readonly env?: WeaveEnv) {
     this.config = config;
     this.storage = new SceneStorage(dataDir);
     this.aggregator = new SceneAggregator(config);
@@ -33,7 +35,9 @@ export class SceneManager {
     }
 
     // 只处理 active entries
-    const activeEntries = entries.filter((e) => e.status === "active");
+    const frozen = this.env ? conflictSet(this.env) : new Set<string>();
+    const activeEntries = entries.filter(e => eligible(e) && !frozen.has(e.id));
+    const byId = new Map(activeEntries.map(e => [e.id, e]));
 
     // 识别候选
     const candidates = this.aggregator.identifyCandidates(activeEntries);
@@ -49,6 +53,8 @@ export class SceneManager {
     for (const candidate of candidates) {
       const scene = this.aggregator.generateScene(candidate, existingScenes);
 
+      scene.sources = scene.entryIds.map(id => sourceRef(this.env, byId.get(id)!));
+      if (!this.current(scene)) continue;
       const isNew = !existingScenes.some((s) => s.id === scene.id);
       if (isNew) {
         created++;
@@ -74,7 +80,7 @@ export class SceneManager {
       return [];
     }
 
-    const scenes = this.storage.readAllScenes().filter((s) => s.status === "active");
+    const scenes = this.getActiveScenes();
     const hits: SceneHit[] = [];
 
     const queryTokens = query.toLowerCase().split(/\\s+/);
@@ -102,14 +108,21 @@ export class SceneManager {
    * 获取场景块
    */
   getScene(sceneId: string): SceneBlock | null {
-    return this.storage.readScene(sceneId);
+    const scene = this.storage.readScene(sceneId);
+    return scene && this.current(scene) ? scene : null;
+  }
+
+  private current(scene: SceneBlock): boolean {
+    return !this.env || (!!scene.sources && scene.sources.length === scene.entryIds.length &&
+      scene.sources.every((ref, i) => ref.id === scene.entryIds[i] && ref.status === 'active') &&
+      currentSources(this.env, scene.sources));
   }
 
   /**
    * 获取所有活跃场景
    */
   getActiveScenes(): SceneBlock[] {
-    return this.storage.readAllScenes().filter((s) => s.status === "active");
+    return this.storage.readAllScenes().filter(s => s.status === "active" && this.current(s));
   }
 
   /**
@@ -153,7 +166,7 @@ export class SceneManager {
     inactive: number;
     archived: number;
   } {
-    const scenes = this.storage.readAllScenes();
+    const scenes = this.storage.readAllScenes().filter(s => this.current(s));
     return {
       total: scenes.length,
       active: scenes.filter((s) => s.status === "active").length,

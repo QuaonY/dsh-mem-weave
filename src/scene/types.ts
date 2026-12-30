@@ -8,6 +8,7 @@ import type { Level } from "../core/types";
 // ---------- 场景块 ----------
 
 export interface SceneBlock {
+  sources?: import('../store/derived').SourceRef[];
   /** 场景块 ID (scene-001, scene-002...) */
   id: string;
   /** 场景标题 */
@@ -69,7 +70,7 @@ export interface SceneAggregationConfig {
 }
 
 export const DEFAULT_SCENE_CONFIG: SceneAggregationConfig = {
-  enabled: false,
+  enabled: true,
   minEntries: 3,
   maxEntries: 20,
   maxSummaryChars: 500,

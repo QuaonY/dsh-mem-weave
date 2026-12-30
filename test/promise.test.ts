@@ -220,16 +220,17 @@ describe("结算", () => {
     expect(r.suggestions?.promises).toHaveLength(1);
   });
 
-  it("affectRelation 默认关；打开后 kept +0.05", () => {
+  it("affectRelation 默认开；手动关闭后不改变关系", () => {
     const trust = (): number => Number(getPersona(env).config.meta?.relation?.trust ?? 0);
     insertMemory(env, entry({ id: "a", content: "x", dueAt: Date.now() + DAY, promiseState: "pending" }));
     insertMemory(env, entry({ id: "b", content: "y", dueAt: Date.now() + DAY, promiseState: "pending" }));
     const t0 = trust();
+    expect(service.config.promise.affectRelation).toBe(true);
     service.settlePromise("a", "kept", "human");
-    expect(trust()).toBeCloseTo(t0, 6);
-    service.config.promise.affectRelation = true;
+    expect(trust()).toBeCloseTo(t0 + 0.05, 6);
+    service.config.promise.affectRelation = false;
     service.settlePromise("b", "kept", "human");
-    expect(trust()).toBeGreaterThan(t0);
+    expect(trust()).toBeCloseTo(t0 + 0.05, 6);
   });
 
   it("疑似已兑现：只在轮后通知里提示，不自动结算", async () => {

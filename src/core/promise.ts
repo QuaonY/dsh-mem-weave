@@ -35,7 +35,7 @@ export const DEFAULT_PROMISE: PromiseConfig = {
   graceDays: 3,
   maxHorizonDays: 400,
   maxSurface: 5,
-  affectRelation: false,
+  affectRelation: true,
 };
 
 export const PROMISE_LABEL_MAX = 40;

@@ -31,10 +31,10 @@ export interface TurnNotice {
  * @param sessionId 只统计本会话的写入（系统级动作如 dream 不受会话限制）
  * @returns 通知结构，enabled=false 时不显示
  */
-export function buildTurnNotice(env: WeaveEnv, since: number, lang: "zh" | "en", cfg: TurnNoticeConfig, sessionId?: string): TurnNotice {
+export function buildTurnNotice(env: WeaveEnv, since: number, lang: "zh" | "en", cfg: TurnNoticeConfig, sessionId?: string, afterId = 0): TurnNotice {
   if (!cfg.enabled) return { enabled: false, summary: "", body: "" };
 
-  const rows = queryAudit(env, { since, limit: 500, sessionId });
+  const rows = queryAudit(env, { since, limit: 500, sessionId }).filter(row => (row.id ?? 0) > afterId);
   if (rows.length === 0) return { enabled: false, summary: "", body: "" };
 
   // 卡片正文模型可见：审计里存的是原文，出卡片前必须过与注入相同的脱敏

@@ -8,19 +8,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。每节英文在前，「中文」行之后为中文。
 
+## [1.0.6] - 2026-12-30
+
+- **License change:** MemWeave's own code and documentation switch from MIT to [MIT + No Capture License 1.1](./LICENSE). This is a source-available license, not OSI Open Source. Earlier MIT releases and third-party licenses remain unchanged.
+- **Memory and personas:** Inspect the latest injection from the conversation strip. View per-session usage in Injection & budget, manage session persona overrides and choose whether to include the user profile in the first turn.
+- **Recall:** Semantic search prefers compatible local model weights. Keyword and link retrieval remain available without them. Session text indexing is on by default with a 90-day window. End-of-turn checks use local rules, not a separate model call.
+- **Recovery:** Verify backups, review persona and preset changes before import, and see which items were skipped on rollback. Fact history remains opt-in. Pausing preserves recorded history; resuming starts a new baseline without filling the gap.
+- **Fixes:** Corrected conflict resolution after undo, repeated historical corrections, and the handling of derived summaries when importing or enabling history.
+- **Updates:** Choose GitHub, CNB or Automatic in Settings → Update settings. Stable releases are checked at startup and every 12 hours by default. Installation requires confirmation and a restart.
+
+中文
+
+- **许可变更**：忆织自有代码和文档从 MIT 改用 [MIT + No Capture License 1.1](./LICENSE)。新许可为源码可见许可，不属于 OSI 定义的开源许可。此前按 MIT 分发的副本和第三方组件仍适用各自的原许可。
+- **记忆与人格**：点击输入框下方的记忆状态栏查看最近注入，在「注入与预算」查看各会话实际用量。支持单独设置会话人格，也可选择是否在首轮注入用户画像。
+- **检索**：语义检索优先使用兼容的本地模型；没有权重时，关键词和关联检索仍可用。会话原文索引默认开启，窗口为 90 天。轮后检查使用本地规则，不额外调用模型。
+- **数据恢复**：可校验备份、在导入前查看人格和预设变更，并在回滚后查看跳过项。事实历史仍需主动启用；停用时保留已记录的历史，重新启用时建立新基线，不补录停用期间的变更。
+- **修复**：修正撤销后重新裁决冲突、连续撤销追溯更正，以及导入或开启历史时派生摘要失效的问题。
+- **更新**：「设置 → 更新设置」可选择自动、GitHub 或 CNB。默认在启动时及之后每 12 小时检查稳定版，安装需确认，完成后重启 DSH。
+
 ## [1.0.5] - 2026-12-27
 
 - Keep compatible preferences together and preserve scope and expiry across approvals and imports. Show changed fields when a later edit prevents undo.
 - Recall relevant facts on the first turn and after compression. Keep identity answers separate from general profiles.
 - Group all nine settings pages under five navigation tabs.
-- Back up your memory database before upgrading. The schema upgrades to v17. Local preference capture is enabled by default; set `write.autoMemory` to `false` to disable it.
+- Local preference capture is enabled by default; set `write.autoMemory` to `false` to disable it.
 
 中文
 
 - 兼容的多项喜好可共存，审批和导入保留分区与有效期。后续编辑导致无法撤销时，显示冲突字段。
 - 首轮及上下文压缩后按问题召回记忆，身份问答与普通画像分开处理。
 - 设置页合并为五组导航，保留全部九个功能页面。
-- 升级前请备份记忆库。数据库结构将升级至 v17；本地偏好自动记忆默认开启，可设置 `write.autoMemory=false` 关闭。
+- 本地偏好自动记忆默认开启，可设置 `write.autoMemory=false` 关闭。
 
 ## [1.0.4] - 2026-11-20
 

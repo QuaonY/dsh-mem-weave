@@ -18,7 +18,7 @@
 import { t } from "../i18n";
 import { type AnyCtx, el, ensureStyles, setCtx, setRpcCtx, state } from "./ui";
 import { navigate, refresh, render, setRoot } from "./pages";
-import { mountBadge, unmountBadge } from "./badge";
+import { badgeSession, mountBadge, unmountBadge } from "./badge";
 import { REMOTE_CONTRIBUTION } from "./remote";
 import { loadAccountNickname, setAccountNickname } from "./account";
 
@@ -35,14 +35,14 @@ const React = require("react") as {
  * 把原生 DOM 挂载器包装成宿主插槽用的 React 薄组件。
  * 卸载时调用挂载器返回的 disposer（资源生命周期随组件）。
  */
-function domSlot(mount: (host: HTMLElement, props: Record<string, unknown>) => Disposer): (props: Record<string, unknown>) => unknown {
+function domSlot(mount: (host: HTMLElement, props: Record<string, unknown>) => Disposer, sessionScoped = false): (props: Record<string, unknown>) => unknown {
   return function MemWeaveSlot(props: Record<string, unknown>): unknown {
     const ref = React.useRef<HTMLElement | null>(null);
     React.useEffect(() => {
       const host = ref.current;
       if (!host) return undefined;
       return mount(host, props);
-    }, []);
+    }, [sessionScoped ? badgeSession(props) : ""]);
     return React.createElement("div", { ref, style: { display: "contents" } });
   };
 }
@@ -203,10 +203,10 @@ function setupUi(ctx: AnyCtx): Disposer {
     });
 
     // 会话侧栏状态徽章（冲突/候选/撤销/本轮）；容器直接从插槽拿，不写回 ctx
-    const BadgeDock = domSlot((host) => {
-      mountBadge(ctx, host);
+    const BadgeDock = domSlot((host, props) => {
+      mountBadge(ctx, host, badgeSession(props));
       return () => unmountBadge();
-    });
+    }, true);
 
     // 插槽就绪（父条目声明）时才注册；未声明则静默等待，注册异常就地吞掉。
     const registerOnSlot = (name: string, spec: Record<string, unknown>, comp: unknown): void => {

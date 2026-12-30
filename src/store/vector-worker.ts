@@ -9,7 +9,10 @@
 
 import type { WeaveEnv } from "./db";
 import type { EmbeddingJob, EmbeddingProvider } from "./vector";
-import { getEmbeddingProvider, getVectorBackend, storeEmbeddingAsync } from "./vector";
+import { randomUUID } from "node:crypto";
+import { LAYER_TABLES } from "./schema";
+import { getEmbeddingProvider, getVectorBackend, getPendingJobs, writeEmbedding } from "./vector";
+import { embeddingFingerprint, eligible, finishRebuild, generation, matchesProvider, recoverJobs, vectorWrite, writeFingerprint, writeGeneration } from "./vector-generation";
 
 /** Embedding 生成器接口由 `./vector` 定义，这里保持再导出以免旧导入路径失效 */
 export type { EmbeddingProvider };
@@ -33,111 +36,66 @@ const DEFAULT_WORKER_CONFIG: WorkerConfig = {
   retryDelayMs: 5000, // 5 秒
 };
 
-/** 获取待处理任务 */
-function getPendingJobs(env: WeaveEnv, limit: number): EmbeddingJob[] {
-  try {
-    const rows = env.db
-      .prepare(
-        `SELECT id, memory_id, level, content, status, created_at, processed_at, error, retries
-         FROM embedding_jobs
-         WHERE status = 'pending'
-         ORDER BY created_at ASC
-         LIMIT ?`,
-      )
-      .all(limit) as Array<{
-      id: string;
-      memory_id: string;
-      level: string;
-      content: string;
-      status: string;
-      created_at: number;
-      processed_at: number | null;
-      error: string | null;
-      retries: number;
-    }>;
-
-    return rows.map((r) => ({
-      id: r.id,
-      memoryId: r.memory_id,
-      level: r.level as any,
-      content: r.content,
-      status: r.status as any,
-      createdAt: r.created_at,
-      processedAt: r.processed_at,
-      error: r.error,
-      retries: r.retries,
-    }));
-  } catch {
-    return [];
-  }
+// 生成前检查一次，生成后持写锁再次检查；批次里的下一项也可能已经被撤销。
+function validSource({ db }: WeaveEnv, job: EmbeddingJob) {
+  const table = LAYER_TABLES[job.level];
+  return !!table && !!db.prepare("SELECT 1 FROM " + table + " WHERE id=? AND content=? AND " + eligible)
+    .get(job.memoryId, job.content);
 }
 
-/** 更新任务状态 */
-function updateJobStatus(
-  env: WeaveEnv,
-  jobId: string,
-  status: "processing" | "done" | "failed",
-  error?: string,
-): void {
-  try {
-    const now = Date.now();
-    if (status === "processing") {
-      env.db.prepare("UPDATE embedding_jobs SET status = ? WHERE id = ?").run(status, jobId);
-    } else if (status === "done") {
-      // 安全修复：完成后清空 content，减少敏感数据落盘面。
-      // 原文已经生成向量存到 memory_embeddings，队列里留着占空间且无用。
-      env.db
-        .prepare("UPDATE embedding_jobs SET status = ?, processed_at = ?, error = NULL, content = '' WHERE id = ?")
-        .run(status, now, jobId);
-    } else {
-      // failed: 保留 content 供重试或人工排查
-      env.db
-        .prepare("UPDATE embedding_jobs SET status = ?, processed_at = ?, error = ? WHERE id = ?")
-        .run(status, now, error ?? null, jobId);
+async function processJob(env: WeaveEnv, job: EmbeddingJob, provider: EmbeddingProvider, cfg: WorkerConfig): Promise<keyof Omit<WorkerStats, "processed">> {
+  const db = env.db;
+  const claim = randomUUID();
+  const owner = getEmbeddingProvider();
+  const claimed = vectorWrite(env, () => {
+    if (!db.prepare(`UPDATE embedding_jobs SET status='processing',claim=?,lease_until=?
+      WHERE id=? AND status='pending' AND content=? AND retries=? AND generation=${writeGeneration} AND fingerprint IS ${writeFingerprint}`)
+      .run(claim, Date.now() + cfg.timeoutMs + 5000, job.id, job.content, job.retries).changes) return false;
+    if (!matchesProvider(env, provider)) {
+      db.prepare("UPDATE embedding_jobs SET status='pending',claim=NULL,lease_until=NULL WHERE claim=?").run(claim);
+      return false;
     }
-  } catch {
-    // 状态更新失败不阻塞
-  }
-}
-
-/** 增加重试次数 */
-function incrementRetries(env: WeaveEnv, jobId: string): void {
+    if (!validSource(env, job)) {
+      db.prepare("DELETE FROM embedding_jobs WHERE id=?").run(job.id);
+      return false;
+    }
+    return true;
+  });
+  if (!claimed) return "skipped";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (result: Float32Array | string) => vectorWrite(env, () => {
+    if (db !== env.db || !db.prepare(`UPDATE embedding_jobs SET claim=NULL,lease_until=NULL,processed_at=?
+        WHERE id=? AND claim=? AND status='processing' AND generation=${writeGeneration} AND fingerprint IS ${writeFingerprint}`).run(Date.now(), job.id, claim).changes) return "skipped" as const;
+    if (!validSource(env, job)) {
+      db.prepare("DELETE FROM embedding_jobs WHERE id=?").run(job.id);
+      return "skipped" as const;
+    }
+    if (!matchesProvider(env, provider) || (owner === provider && owner !== getEmbeddingProvider())) {
+      db.prepare("UPDATE embedding_jobs SET status='pending' WHERE id=?").run(job.id);
+      return "skipped" as const;
+    }
+    if (typeof result === "string") {
+      const retry = job.retries + 1 < cfg.maxRetries;
+      db.prepare("UPDATE embedding_jobs SET status=?, retries=retries+1, error=? WHERE id=?")
+        .run(retry ? "pending" : "failed", result, job.id);
+      return retry ? "retried" as const : "failed" as const;
+    }
+    if (result.length !== provider.dimensions) throw new Error("embedding dimension mismatch");
+    writeEmbedding(env, job.memoryId, job.level, result, provider.provider, provider.model, embeddingFingerprint(provider));
+    db.prepare("UPDATE embedding_jobs SET status='done',error=NULL,content='' WHERE id=?").run(job.id);
+    return "succeeded" as const;
+  });
   try {
-    env.db.prepare("UPDATE embedding_jobs SET retries = retries + 1, status = 'pending' WHERE id = ?").run(jobId);
-  } catch {
-    // 重试失败不阻塞
-  }
-}
-
-/** 处理单个任务（带超时） */
-async function processJob(
-  env: WeaveEnv,
-  job: EmbeddingJob,
-  provider: EmbeddingProvider,
-  timeoutMs: number,
-): Promise<{ ok: boolean; error?: string }> {
-  try {
-    // 标记为处理中
-    updateJobStatus(env, job.id, "processing");
-
-    // 生成 embedding（带超时）
+    if (job.retries >= cfg.maxRetries) return finish("max retries exceeded");
     const embedding = await Promise.race([
       provider.generate(job.content),
-      new Promise<Float32Array>((_, reject) =>
-        setTimeout(() => reject(new Error("timeout")), timeoutMs),
-      ),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), cfg.timeoutMs); }),
     ]);
-
-    // 存储到向量后端
-    await storeEmbeddingAsync(env, job.memoryId, job.level, embedding, provider.provider, provider.model);
-
-    // 标记完成
-    updateJobStatus(env, job.id, "done");
-
-    return { ok: true };
-  } catch (err: any) {
-    const error = err?.message ?? String(err);
-    return { ok: false, error };
+    return finish(embedding);
+  } catch (err) {
+    return finish(err instanceof Error ? err.message : String(err));
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -182,45 +140,18 @@ export async function runVectorWorker(
     return stats; // 无 provider，跳过（宿主未实现）
   }
 
-  // 获取待处理任务
-  const jobs = getPendingJobs(env, cfg.batchSize);
-  if (jobs.length === 0) {
-    return stats; // 没有待处理任务
-  }
-
-  // 逐个处理（顺序执行以避免 API rate limit）
-  for (const job of jobs) {
+  if (env.readonly || !matchesProvider(env, provider)) return stats;
+  recoverJobs(env);
+  const connection = env.db;
+  const managed = getEmbeddingProvider() === provider;
+  for (const job of getPendingJobs(env, cfg.batchSize)) {
+    if (connection !== env.db || (managed && getEmbeddingProvider() !== provider)) break;
+    const result = await processJob(env, job, provider, cfg);
     stats.processed++;
-
-    // 检查重试次数
-    if (job.retries >= cfg.maxRetries) {
-      updateJobStatus(env, job.id, "failed", `max retries (${cfg.maxRetries}) exceeded`);
-      stats.skipped++;
-      continue;
-    }
-
-    // 处理任务
-    const result = await processJob(env, job, provider, cfg.timeoutMs);
-
-    if (result.ok) {
-      stats.succeeded++;
-    } else {
-      // 失败：增加重试或标记失败
-      if (job.retries + 1 < cfg.maxRetries) {
-        incrementRetries(env, job.id);
-        stats.retried++;
-
-        // 重试延迟
-        if (cfg.retryDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, cfg.retryDelayMs));
-        }
-      } else {
-        updateJobStatus(env, job.id, "failed", result.error);
-        stats.failed++;
-      }
-    }
+    stats[result]++;
+    if (result === "retried" && cfg.retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, cfg.retryDelayMs));
   }
-
+  if (connection === env.db && generation(env).building != null) vectorWrite(env, () => finishRebuild(env));
   return stats;
 }
 
@@ -264,10 +195,10 @@ export function pruneCompletedJobs(env: WeaveEnv, keepRecent: number = 1000): nu
     const result = env.db
       .prepare(
         `DELETE FROM embedding_jobs
-         WHERE status IN ('done', 'failed')
+         WHERE (status='done' OR (status='failed' AND NOT EXISTS (SELECT 1 FROM vector_generation WHERE building IS NOT NULL)))
          AND id NOT IN (
            SELECT id FROM embedding_jobs
-           WHERE status IN ('done', 'failed')
+           WHERE (status='done' OR (status='failed' AND NOT EXISTS (SELECT 1 FROM vector_generation WHERE building IS NOT NULL)))
            ORDER BY processed_at DESC
            LIMIT ?
          )`,

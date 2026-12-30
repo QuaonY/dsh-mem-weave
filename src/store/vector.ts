@@ -23,6 +23,9 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { loadOptionalDep, markOptionalDepFailure, resetOptionalDepCache } from "./vector-loader";
 
+import { embeddingFingerprint, type EmbeddingIdentity, writeFingerprint, compatible, eligible, ensureGenerations, generation, matchesProvider, queueLevel, vectorWrite, writeGeneration } from "./vector-generation";
+export { beginRebuild, generation as getVectorGeneration, rollbackVectorIndex } from "./vector-generation";
+
 const LEVELS = LEVEL_ORDER;
 const tableOf = (level: Level): string => LAYER_TABLES[level];
 
@@ -30,10 +33,10 @@ const tableOf = (level: Level): string => LAYER_TABLES[level];
 export type VectorBackend = "sqlite-vec" | "vectra" | "builtin" | "disabled";
 
 /** 当前使用的后端（全局缓存） */
-let currentBackend: VectorBackend | null = null;
+let backends = new WeakMap<WeaveEnv["db"], VectorBackend>();
 
 /** 向量配置 */
-export interface VectorConfig {
+export interface VectorConfig extends EmbeddingIdentity {
   /** 是否启用向量检索 */
   enabled: boolean;
   /** 向量维度 */
@@ -71,7 +74,7 @@ export interface VectorSearchResult {
  * 从 `vector-worker` 移到 `vector`，因为 `searchSimilar` 也要用它；
  * `vector-worker` 保持再导出，旧的导入路径不变。
  */
-export interface EmbeddingProvider {
+export interface EmbeddingProvider extends EmbeddingIdentity {
   /** 生成 embedding 向量 */
   generate(text: string): Promise<Float32Array>;
   /** 向量维度 */
@@ -95,7 +98,7 @@ export function getEmbeddingProvider(): EmbeddingProvider | null {
 }
 
 /** vectra 索引实例（按 env.dataDir 缓存） */
-const vectraIndexCache = new Map<string, any>();
+let vectraIndexCache = new WeakMap<WeaveEnv["db"], { revision: number; key: string; index: Promise<any> }>();
 
 /** 当前 sqlite-vec 是从哪里加载的（状态展示用） */
 let sqliteVecSource: "bundled" | "npm" | null = null;
@@ -202,44 +205,24 @@ function checkVectra(): boolean {
 
 /** 检测最佳可用后端 */
 export function detectBestBackend(env: WeaveEnv): VectorBackend {
-  if (currentBackend) return currentBackend;
-
-  // 显式总开关：用户主动要「完全不要向量」时才走 disabled
-  if (process.env.MEMWEAVE_VECTOR_BACKEND === "off") {
-    currentBackend = "disabled";
-    return "disabled";
-  }
-
-  // 优先 sqlite-vec
-  if (checkSqliteVec(env)) {
-    currentBackend = "sqlite-vec";
-    return "sqlite-vec";
-  }
-
-  // 降级 vectra
-  if (checkVectra()) {
-    currentBackend = "vectra";
-    return "vectra";
-  }
-
-  // 最终兜底：包内自带的 SQLite BLOB + JS 余弦
-  currentBackend = "builtin";
-  return "builtin";
+  const cached = backends.get(env.db);
+  if (cached) return cached;
+  const backend = process.env.MEMWEAVE_VECTOR_BACKEND === "off" ? "disabled"
+    : checkSqliteVec(env) ? "sqlite-vec" : checkVectra() ? "vectra" : "builtin";
+  backends.set(env.db, backend);
+  return backend;
 }
 
 /** 获取当前后端 */
 export function getVectorBackend(env: WeaveEnv): VectorBackend {
-  if (!currentBackend) {
-    return detectBestBackend(env);
-  }
-  return currentBackend;
+  return detectBestBackend(env);
 }
 
 /** 重置后端检测（用于重试安装） */
 export function resetBackendDetection(): void {
-  currentBackend = null;
+  backends = new WeakMap();
   sqliteVecSource = null;
-  vectraIndexCache.clear();
+  vectraIndexCache = new WeakMap();
   resetOptionalDepCache();
 }
 
@@ -298,6 +281,8 @@ export function ensureVectorTables(env: WeaveEnv): void {
     } catch {
       // 建表失败不阻塞
     }
+    ensureGenerations(env);
+    importLegacyVectra(env);
     scrubEmbeddingResidue(env);
   }
 }
@@ -329,13 +314,16 @@ export function scrubEmbeddingResidue(env: WeaveEnv): { clearedContent: number; 
       const vecs = env.db
         .prepare("DELETE FROM memory_embeddings WHERE memory_id IN (SELECT id FROM " + table + " WHERE is_sensitive = 1)")
         .run().changes;
+      for (const extra of ["vector_stage", "vector_previous"]) {
+        withdrawn += Number(env.db.prepare("DELETE FROM " + extra + " WHERE memory_id IN (SELECT id FROM " + table + " WHERE is_sensitive = 1)").run().changes);
+      }
       withdrawn += Number(jobs) + Number(vecs);
     } catch {
       // 旧库没有 is_sensitive 列或向量表：没有可撤的
     }
   }
   // vectra 的向量在 index.json 里，不在 memory_embeddings：按敏感 id 逐条从文件里删
-  if (currentBackend === "vectra") {
+  if (existsSync(join(env.dataDir, "vector-index", "index.json"))) {
     for (const level of LEVELS) {
       try {
         const rows = env.db.prepare("SELECT id FROM " + tableOf(level) + " WHERE is_sensitive = 1").all() as Array<{
@@ -350,30 +338,54 @@ export function scrubEmbeddingResidue(env: WeaveEnv): { clearedContent: number; 
   return { clearedContent, withdrawn };
 }
 
-/** 获取或创建 vectra 索引实例 */
-async function getVectraIndex(env: WeaveEnv): Promise<any> {
-  const cacheKey = env.dataDir;
-  if (vectraIndexCache.has(cacheKey)) {
-    return vectraIndexCache.get(cacheKey);
-  }
-  
-  try {
-    const dep = loadOptionalDep<{ LocalIndex: new (path: string) => any }>("vectra");
-    if (!dep.available || !dep.mod) throw new Error("vectra not installed");
-    const { LocalIndex } = dep.mod;
-    const indexPath = join(env.dataDir, "vector-index");
-    
-    const index = new LocalIndex(indexPath);
-    
-    // 确保索引已初始化
-    if (!await index.isIndexCreated()) {
-      await index.createIndex({ version: 1 });
+// 旧版文件只迁移一次。新写入统一由 SQLite 事务提交，Vectra 只持有可丢弃的查询快照，
+// 避免异步 upsert 将并发删除的条目连同整个旧 index.json 写回。
+function importLegacyVectra(env: WeaveEnv) {
+  const file = join(env.dataDir, "vector-index", "index.json");
+  if (generation(env).imported) return;
+  vectorWrite(env, () => {
+    if (!env.db.prepare("UPDATE vector_generation SET imported=1 WHERE imported=0").run().changes || !existsSync(file)) return;
+    let items;
+    try { items = JSON.parse(readFileSync(file, "utf8")).items; } catch { return; }
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      const { id, vector, metadata } = item ?? {};
+      if (typeof metadata?.provider !== "string" || typeof metadata.model !== "string") continue;
+      if (!LEVELS.includes(metadata?.level) || !Array.isArray(vector) || !vector.every(Number.isFinite) || typeof id !== "string") continue;
+      if (!env.db.prepare("SELECT 1 FROM " + tableOf(metadata.level) + " WHERE id=? AND " + eligible).get(id)) continue;
+      env.db.prepare("INSERT OR IGNORE INTO memory_embeddings(memory_id,level,embedding,dimensions,provider,model,created_at) VALUES(?,?,?,?,?,?,?)")
+        .run(id, metadata.level, Buffer.from(new Float32Array(vector).buffer), vector.length, metadata.provider ?? null, metadata.model ?? null, Date.now());
     }
-    
-    vectraIndexCache.set(cacheKey, index);
-    return index;
-  } catch (e) {
-    throw new Error("vectra initialization failed: " + (e instanceof Error ? e.message : String(e)));
+  });
+}
+
+async function getVectraIndex(env: WeaveEnv, dimensions: number) {
+  const { revision } = generation(env);
+  const key = JSON.stringify([dimensions, getVectorConfig(env)]);
+  const cached = vectraIndexCache.get(env.db);
+  if (cached?.revision === revision && cached.key === key) return cached.index;
+  const dep = loadOptionalDep<{ LocalIndex: new (...args: any[]) => any }>("vectra");
+  if (!dep.available || !dep.mod) throw new Error("vectra not installed");
+  const { LocalIndex } = dep.mod;
+  const rows = env.db.prepare("SELECT * FROM memory_embeddings e WHERE dimensions=? AND " + compatible).all(dimensions);
+  const index = (async () => {
+    let snapshot = Buffer.alloc(0) as Buffer;
+    const storage = {
+      pathExists: async () => snapshot.length > 0, createFolder: async () => {},
+      readFile: async () => snapshot, upsertFile: async (_: string, bytes: Buffer) => { snapshot = bytes; },
+    };
+    const view = new LocalIndex(join(env.dataDir, "vector-index"), undefined, storage);
+    if (view.storage !== undefined && view.storage !== storage) throw new Error("unsupported vectra storage");
+    await view.createIndex({ version: 1 });
+    const items = rows.map(r => ({ id: r.memory_id, vector: Array.from(blobToVector(r.embedding as Uint8Array)), metadata: { level: r.level } }));
+    if (view.batchInsertItems) await view.batchInsertItems(items);
+    else for (const item of items) await view.upsertItem(item);
+    return view;
+  })();
+  vectraIndexCache.set(env.db, { revision, key, index });
+  try { return await index; } catch (err) {
+    if (vectraIndexCache.get(env.db)?.index === index) vectraIndexCache.delete(env.db);
+    throw err;
   }
 }
 
@@ -381,12 +393,13 @@ async function getVectraIndex(env: WeaveEnv): Promise<any> {
 export function getVectorConfig(env: WeaveEnv): VectorConfig | null {
   try {
     const row = env.db
-      .prepare("SELECT enabled, dimensions, provider, model FROM vector_config WHERE id = 1")
-      .get() as { enabled: number; dimensions: number; provider: string | null; model: string | null } | undefined;
+      .prepare("SELECT enabled, dimensions, provider, model, fingerprint FROM vector_config WHERE id = 1")
+      .get() as { enabled: number; dimensions: number; provider: string | null; model: string | null; fingerprint: string | null } | undefined;
     
     if (!row) return null;
     
     return {
+      fingerprint: row.fingerprint ?? undefined,
       enabled: row.enabled === 1,
       dimensions: row.dimensions,
       provider: row.provider ?? undefined,
@@ -408,11 +421,10 @@ export function setVectorConfig(env: WeaveEnv, cfg: Partial<VectorConfig>): void
     const dimensions = cfg.dimensions ?? cur?.dimensions ?? 384;
     const provider = cfg.provider ?? cur?.provider ?? null;
     const model = cfg.model ?? cur?.model ?? null;
-    const changed =
-      cur != null &&
-      (dimensions !== cur.dimensions ||
-        provider !== (cur.provider ?? null) ||
-        model !== (cur.model ?? null));
+    const tripleChanged = dimensions !== cur?.dimensions || provider !== (cur?.provider ?? null) || model !== (cur?.model ?? null);
+    const fingerprint = embeddingFingerprint({ ...cfg, dimensions, provider: provider ?? undefined, model: model ?? undefined })
+      ?? (tripleChanged || "fingerprint" in cfg ? null : cur?.fingerprint ?? null);
+    const changed = cur != null && (tripleChanged || fingerprint !== (cur.fingerprint ?? null));
     // 无关更新（如只开关 enabled）不应清掉已挂起的重建索引标记
     const prev = env.db
       .prepare("SELECT needs_reindex FROM vector_config WHERE id = 1")
@@ -421,12 +433,12 @@ export function setVectorConfig(env: WeaveEnv, cfg: Partial<VectorConfig>): void
 
     env.db
       .prepare(
-        "INSERT INTO vector_config (id, enabled, dimensions, provider, model, needs_reindex, updated_at) " +
-          "VALUES (1, ?, ?, ?, ?, ?, ?) " +
-          "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, dimensions=excluded.dimensions, " +
-          "provider=excluded.provider, model=excluded.model, needs_reindex=excluded.needs_reindex, updated_at=excluded.updated_at",
+        `INSERT INTO vector_config (id,enabled,dimensions,provider,model,fingerprint,needs_reindex,updated_at)
+          VALUES (1,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,
+          dimensions=excluded.dimensions, provider=excluded.provider, model=excluded.model,
+          fingerprint=excluded.fingerprint, needs_reindex=excluded.needs_reindex, updated_at=excluded.updated_at`,
       )
-      .run(enabled ? 1 : 0, dimensions, provider, model, needsReindex, now);
+      .run(enabled ? 1 : 0, dimensions, provider, model, fingerprint, needsReindex, now);
   } catch {
     // 配置失败不阻塞
   }
@@ -446,13 +458,16 @@ export function enqueueEmbedding(env: WeaveEnv, entry: MemoryEntry): void {
   if ((entry as { is_sensitive?: number }).is_sensitive === 1) return;
   
   try {
-    const id = "emb-" + entry.id + "-" + Date.now();
-    env.db
-      .prepare(
-        "INSERT OR IGNORE INTO embedding_jobs (id, memory_id, level, content, status, created_at) " +
-          "VALUES (?, ?, ?, ?, 'pending', ?)",
-      )
-      .run(id, entry.id, entry.level, entry.content, Date.now());
+    vectorWrite(env, () => {
+      env.db.prepare("DELETE FROM embedding_jobs WHERE memory_id=?").run(entry.id);
+      env.db.prepare("DELETE FROM vector_stage WHERE memory_id=?").run(entry.id);
+      // 保留先入队后插入的旧接口；已落库时只采信库中非敏感的最新正文。
+      if (!queueLevel(env, entry.level, entry.id)) {
+        env.db.prepare(`INSERT INTO embedding_jobs(id,memory_id,level,content,created_at,generation,fingerprint)
+          SELECT 'emb-'||hex(randomblob(16)),?,?,?,?,${writeGeneration},${writeFingerprint} WHERE NOT EXISTS (SELECT 1 FROM ${tableOf(entry.level)} WHERE id=?)`)
+          .run(entry.id, entry.level, entry.content, Date.now(), entry.id);
+      }
+    });
   } catch {
     // 入队失败不阻塞写入
   }
@@ -484,7 +499,7 @@ export function deleteVectraItemSync(env: WeaveEnv, memoryId: string): boolean {
     const tmp = file + ".tmp";
     writeFileSync(tmp, JSON.stringify(raw), "utf8");
     renameSync(tmp, file);
-    vectraIndexCache.delete(env.dataDir);
+    vectraIndexCache.delete(env.db);
     return true;
   } catch {
     // 索引文件坏掉 / 被占用：下次重建会覆盖
@@ -494,17 +509,13 @@ export function deleteVectraItemSync(env: WeaveEnv, memoryId: string): boolean {
 
 /** 删除记忆的 embedding */
 export function deleteEmbedding(env: WeaveEnv, memoryId: string): void {
-  const backend = getVectorBackend(env);
-  
   try {
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      env.db.prepare("DELETE FROM memory_embeddings WHERE memory_id = ?").run(memoryId);
-    } else if (backend === "vectra") {
-      deleteVectraItemSync(env, memoryId);
-    }
-    
-    // 清除任务队列（各后端都需要）
-    env.db.prepare("DELETE FROM embedding_jobs WHERE memory_id = ?").run(memoryId);
+    vectorWrite(env, () => {
+      for (const table of ["embedding_jobs", "memory_embeddings", "vector_stage", "vector_previous"]) {
+        env.db.prepare("DELETE FROM " + table + " WHERE memory_id=?").run(memoryId);
+      }
+    });
+    deleteVectraItemSync(env, memoryId);
   } catch {
     // 删除失败不阻塞
   }
@@ -521,64 +532,26 @@ export function withdrawSensitiveEmbedding(env: WeaveEnv, memoryId: string): voi
   deleteEmbedding(env, memoryId);
 }
 
-/** 存储 embedding 向量（同步版本，sqlite-vec 与 builtin 共用 BLOB 表） */
-export function storeEmbedding(
-  env: WeaveEnv,
-  memoryId: string,
-  level: Level,
-  embedding: Float32Array,
-  provider?: string,
-  model?: string,
-): void {
-  const backend = getVectorBackend(env);
-  
-  try {
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      // 以 BLOB 存储向量；按 byteOffset/byteLength 切片，避免 subarray 把整块内存写进去
-      const buffer = Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength);
-      env.db
-        .prepare(
-          "INSERT OR REPLACE INTO memory_embeddings (memory_id, level, embedding, dimensions, provider, model, created_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(memoryId, level, buffer, embedding.length, provider ?? null, model ?? null, Date.now());
-    } else if (backend === "vectra") {
-      // vectra 存储是异步的，这里不实现同步版本
-      // 实际存储在 storeEmbeddingAsync 中
-      throw new Error("vectra requires async storage, use storeEmbeddingAsync");
-    }
-  } catch {
-    // 存储失败不阻塞
-  }
+/** Worker 使用严格写入；兼容入口仍然允许调用方忽略后端不可用。 */
+export function writeEmbedding(env: WeaveEnv, memoryId: string, level: Level, embedding: Float32Array, provider?: string, model?: string, fingerprint?: string | null) {
+  if (!embedding.length || !embedding.every(Number.isFinite)) throw new Error("invalid embedding");
+  const table = generation(env).building == null ? "memory_embeddings" : "vector_stage";
+  const cfg = getVectorConfig(env);
+  if ((fingerprint ?? null) !== (cfg?.fingerprint ?? null)) throw new Error("embedding fingerprint mismatch");
+  const buffer = Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength);
+  const written = env.db.prepare("INSERT OR REPLACE INTO " + table +
+    " (memory_id,level,embedding,dimensions,provider,model,created_at,fingerprint) VALUES(?,?,?,?,?,?,?,?)")
+    .run(memoryId, level, buffer, embedding.length, provider ?? cfg?.provider ?? null, model ?? cfg?.model ?? null, Date.now(), fingerprint ?? null);
+  if (!written.changes) throw new Error("embedding not written");
 }
 
-/** 存储 embedding 向量（异步版本，支持两种后端） */
-export async function storeEmbeddingAsync(
-  env: WeaveEnv,
-  memoryId: string,
-  level: Level,
-  embedding: Float32Array,
-  provider?: string,
-  model?: string,
-): Promise<void> {
-  const backend = getVectorBackend(env);
-  
-  try {
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      // 同步存储
-      storeEmbedding(env, memoryId, level, embedding, provider, model);
-    } else if (backend === "vectra") {
-      // vectra 异步存储，使用 upsertItem
-      const index = await getVectraIndex(env);
-      await index.upsertItem({
-        id: memoryId,
-        vector: Array.from(embedding),
-        metadata: { level, provider, model, createdAt: Date.now() },
-      });
-    }
-  } catch {
-    // 存储失败不阻塞
-  }
+export function storeEmbedding(env: WeaveEnv, memoryId: string, level: Level, embedding: Float32Array, provider?: string, model?: string): void {
+  if (getVectorBackend(env) === "disabled") return;
+  try { writeEmbedding(env, memoryId, level, embedding, provider, model); } catch { /* best effort */ }
+}
+
+export async function storeEmbeddingAsync(env: WeaveEnv, memoryId: string, level: Level, embedding: Float32Array, provider?: string, model?: string): Promise<void> {
+  storeEmbedding(env, memoryId, level, embedding, provider, model);
 }
 
 /** 余弦相似度（Float32Array 版本） */
@@ -621,14 +594,14 @@ function searchBuiltinVectors(
   const allowed = new Map<string, string | null>();
   for (const lv of opts.level ? [opts.level] : LEVELS) {
     const rows = env.db
-      .prepare("SELECT id, project FROM " + tableOf(lv) + " WHERE status = 'active'")
+      .prepare("SELECT id, project FROM " + tableOf(lv) + " WHERE status = 'active' AND COALESCE(is_sensitive,0)=0")
       .all() as Array<{ id: string; project: string | null }>;
     for (const r of rows) allowed.set(r.id, r.project ?? null);
   }
   if (allowed.size === 0) return [];
 
   const rows = env.db
-    .prepare("SELECT memory_id, embedding, dimensions FROM memory_embeddings")
+    .prepare("SELECT memory_id, embedding, dimensions FROM memory_embeddings e WHERE " + compatible)
     .all() as Array<{ memory_id: string; embedding: Uint8Array; dimensions: number }>;
 
   const scored: Array<{ id: string; score: number }> = [];
@@ -690,7 +663,7 @@ export function searchVectors(
 
     // 根据 level 筛选（status 放在每个子查询里：写成外层派生表条件会报 no such column）
     const activeFrom = (lv: Level): string =>
-      "SELECT id as memory_id, project FROM " + tableOf(lv) + " WHERE status = 'active'";
+      "SELECT id as memory_id, project FROM " + tableOf(lv) + " WHERE status = 'active' AND COALESCE(is_sensitive,0)=0";
     if (opts.level) {
       sql += activeFrom(opts.level);
     } else {
@@ -700,7 +673,7 @@ export function searchVectors(
     sql += ") m ON e.memory_id = m.memory_id " +
       // 维度不匹配（换了 embedding 模型但没重建索引）直接跳过
       // 否则 vec_distance_cosine 会整条查询报错、把所有结果吞掉
-      "WHERE e.dimensions = ? ";
+      "WHERE e.dimensions = ? AND " + compatible + " ";
 
     // 根据 project 筛选
     if (opts.project !== undefined) {
@@ -757,14 +730,17 @@ export async function searchVectorsAsync(
       return searchVectors(env, query, opts);
     } else if (backend === "vectra") {
       // vectra 异步查询: queryItems(vector, query, topK, filter?, isBm25?)
-      const index = await getVectraIndex(env);
-      const results = await index.queryItems(Array.from(query), "", topK);
+      const before = generation(env);
+      const config = JSON.stringify(getVectorConfig(env));
+      const index = await getVectraIndex(env, query.length);
+      const results = await index.queryItems(Array.from(query), "", Number.MAX_SAFE_INTEGER);
+      if (before.revision !== generation(env).revision || config !== JSON.stringify(getVectorConfig(env))) return [];
       
       // 需要过滤 level/project/status
       const activeIds = new Set<string>();
       for (const lv of opts.level ? [opts.level] : LEVELS) {
         const table = tableOf(lv);
-        let sql = "SELECT id FROM " + table + " WHERE status = 'active'";
+        let sql = "SELECT id FROM " + table + " WHERE status = 'active' AND COALESCE(is_sensitive,0)=0";
         if (opts.project !== undefined) {
           sql += opts.project === "" ? " AND (project IS NULL OR project = '')" : " AND project = ?";
         }
@@ -777,6 +753,7 @@ export async function searchVectorsAsync(
       // vectra 的 QueryResult: { item: IndexItem, score: number }
       return results
         .filter((r: any) => activeIds.has(r.item.id) && r.score >= minScore)
+        .slice(0, topK)
         .map((r: any) => ({
           id: r.item.id,
           distance: 1 - r.score, // vectra 返回的是相似度 [0,1]，转为距离
@@ -870,104 +847,54 @@ export function getVectorStats(env: WeaveEnv): {
   pending: number;
   failed: number;
   totalActive: number;
-  /** 维度与当前配置不一致的旧向量：切模型后它们既查不到也会占位，必须重建 */
+  /** 提供者、模型或维度与当前配置不一致的旧向量 */
   stale: number;
 } {
   const backend = getVectorBackend(env);
   
   try {
-    let indexed = 0;
-    
-    // sqlite-vec / builtin: 从表统计
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      try {
-        indexed = (env.db.prepare("SELECT COUNT(*) as c FROM memory_embeddings").get() as { c: number }).c;
-      } catch {
-        indexed = 0;
-      }
-    }
-    // vectra: 向量在索引文件里，不在 SQLite；读 index.json 的 items 长度
-    else if (backend === "vectra") {
-      indexed = countVectraItems(env.dataDir);
-    }
-    
+    const indexed = Number(env.db.prepare("SELECT COUNT(*) AS n FROM memory_embeddings").get()?.n);
     const pending = (env.db.prepare("SELECT COUNT(*) as c FROM embedding_jobs WHERE status = 'pending'").get() as { c: number }).c;
     const failed = (env.db.prepare("SELECT COUNT(*) as c FROM embedding_jobs WHERE status = 'failed'").get() as { c: number }).c;
     
     let totalActive = 0;
     for (const level of LEVELS) {
       const table = tableOf(level);
-      const row = env.db.prepare("SELECT COUNT(*) as c FROM " + table + " WHERE status = 'active'").get() as { c: number };
+      const row = env.db.prepare("SELECT COUNT(*) as c FROM " + table + " WHERE status = 'active' AND COALESCE(is_sensitive,0)=0").get() as { c: number };
       totalActive += row.c;
     }
 
-    // 切模型后旧维度的向量还在表里：检索时被维度闸门跳过，但会让「已索引 N」虚高
-    // 用户看到 107/107 却召回不到东西。这里单独数出来，界面提示需要重建。
-    let stale = 0;
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      try {
-        const dims = getVectorConfig(env)?.dimensions;
-        if (typeof dims === "number" && dims > 0) {
-          stale = (
-            env.db.prepare("SELECT COUNT(*) as c FROM memory_embeddings WHERE dimensions <> ?").get(dims) as { c: number }
-          ).c;
-        }
-      } catch {
-        stale = 0;
-      }
-    }
-    
+    const stale = Number(env.db.prepare("SELECT COUNT(*) AS n FROM memory_embeddings e WHERE NOT " + compatible).get()?.n);
+    // 重建期间旧代仅用于回退，不把不兼容的向量算作当前可查或需要再次重建。
+    if (stale && generation(env).building != null) return { backend, indexed: indexed - stale, pending, failed, totalActive, stale: 0 };
     return { backend, indexed, pending, failed, totalActive, stale };
   } catch {
     return { backend, indexed: 0, pending: 0, failed: 0, totalActive: 0, stale: 0 };
   }
 }
 
-/** 清空所有向量索引（重建前） */
+/** 仅显式清空/恢复出厂使用，重建不能走这里。 */
 export function clearAllVectors(env: WeaveEnv): void {
-  const backend = getVectorBackend(env);
-  
-  try {
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      env.db.exec("DELETE FROM memory_embeddings");
-    } else if (backend === "vectra") {
-      // vectra: 清空索引目录（需要异步）
-      // 这里只清除任务队列，索引在 clearAllVectorsAsync 中清除
-    }
-    
-    env.db.exec("DELETE FROM embedding_jobs");
-  } catch {
-    // 清空失败不阻塞
-  }
+  vectorWrite(env, () => {
+    env.db.exec(`DELETE FROM embedding_jobs; DELETE FROM memory_embeddings; DELETE FROM vector_stage; DELETE FROM vector_previous;
+      UPDATE vector_generation SET active=0, building=NULL, previous=NULL, imported=1;
+      UPDATE vector_config SET needs_reindex=0;`);
+  });
+  vectraIndexCache.delete(env.db);
+  const file = join(env.dataDir, "vector-index", "index.json");
+  if (existsSync(file)) writeFileSync(file, JSON.stringify({version:1, metadata_config:{}, items:[]}));
 }
 
-/** 清空所有向量索引（异步版本，支持 vectra） */
 export async function clearAllVectorsAsync(env: WeaveEnv): Promise<void> {
-  const backend = getVectorBackend(env);
-  
-  try {
-    if (backend === "sqlite-vec" || backend === "builtin") {
-      clearAllVectors(env);
-    } else if (backend === "vectra") {
-      const index = await getVectraIndex(env);
-      // 获取所有项目 ID 并批量删除
-      const items = await index.listItems();
-      const ids = items.map((item: any) => item.id);
-      if (ids.length > 0) {
-        await index.deleteItems(ids);
-      }
-      
-      env.db.exec("DELETE FROM embedding_jobs");
-    }
-  } catch {
-    // 清空失败不阻塞
-  }
+  clearAllVectors(env);
 }
 
 // ==================== Embedding 配置管理 ====================
 
 /** Embedding 配置 */
+export type EmbeddingTarget = EmbeddingIdentity & Pick<EmbeddingProvider, "provider" | "model" | "dimensions">;
 export interface EmbeddingConfigInfo {
+  fingerprint?: string;
   provider: string | null;
   model: string | null;
   dimensions: number;
@@ -977,8 +904,8 @@ export interface EmbeddingConfigInfo {
 /** 获取当前 embedding 配置 */
 export function getEmbeddingConfig(env: WeaveEnv): EmbeddingConfigInfo | null {
   try {
-    const row = env.db.prepare("SELECT provider, model, dimensions, updated_at FROM embedding_config WHERE id = 1").get() as 
-      { provider: string | null; model: string | null; dimensions: number; updated_at: number } | undefined;
+    const row = env.db.prepare("SELECT * FROM embedding_config WHERE id = 1").get() as
+      { provider: string | null; model: string | null; dimensions: number; updated_at: number; fingerprint?: string | null } | undefined;
     
     if (!row) {
       return null;
@@ -988,6 +915,7 @@ export function getEmbeddingConfig(env: WeaveEnv): EmbeddingConfigInfo | null {
       provider: row.provider,
       model: row.model,
       dimensions: row.dimensions,
+      fingerprint: row.fingerprint ?? undefined,
       updatedAt: row.updated_at,
     };
   } catch {
@@ -998,31 +926,24 @@ export function getEmbeddingConfig(env: WeaveEnv): EmbeddingConfigInfo | null {
 /** 设置 embedding 配置 */
 export function setEmbeddingConfig(
   env: WeaveEnv,
-  config: {
-    provider: string;
-    model: string;
-    dimensions: number;
-  }
+  config: EmbeddingTarget
 ): void {
   const now = Date.now();
   
   env.db.prepare(`
-    INSERT INTO embedding_config (id, provider, model, dimensions, updated_at)
-    VALUES (1, ?, ?, ?, ?)
+    INSERT INTO embedding_config (id, provider, model, dimensions, updated_at, fingerprint)
+    VALUES (1, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       provider = excluded.provider,
       model = excluded.model,
       dimensions = excluded.dimensions,
+      fingerprint = excluded.fingerprint,
       updated_at = excluded.updated_at
-  `).run(config.provider, config.model, config.dimensions, now);
+  `).run(config.provider, config.model, config.dimensions, now, embeddingFingerprint(config));
 }
 
 /** 检查是否需要重建索引（配置变化） */
-export function needsReindex(env: WeaveEnv, newConfig: {
-  provider: string;
-  model: string;
-  dimensions: number;
-}): boolean {
+export function needsReindex(env: WeaveEnv, newConfig: EmbeddingTarget): boolean {
   const current = getEmbeddingConfig(env);
   
   // 第一次配置，不需要重建
@@ -1034,7 +955,8 @@ export function needsReindex(env: WeaveEnv, newConfig: {
   return (
     current.provider !== newConfig.provider ||
     current.model !== newConfig.model ||
-    current.dimensions !== newConfig.dimensions
+    current.dimensions !== newConfig.dimensions ||
+    (current.fingerprint ?? null) !== embeddingFingerprint(newConfig)
   );
 }
 
@@ -1044,11 +966,7 @@ export function needsReindex(env: WeaveEnv, newConfig: {
  */
 export function updateEmbeddingConfig(
   env: WeaveEnv,
-  config: {
-    provider: string;
-    model: string;
-    dimensions: number;
-  }
+  config: EmbeddingTarget
 ): boolean {
   const needsRebuild = needsReindex(env, config);
   setEmbeddingConfig(env, config);
@@ -1059,7 +977,7 @@ export function updateEmbeddingConfig(
 function readActiveContent(env: WeaveEnv, memoryId: string): string | null {
   for (const level of LEVELS) {
     const row = env.db
-      .prepare("SELECT content FROM " + tableOf(level) + " WHERE id = ? AND status = 'active'")
+      .prepare("SELECT content FROM " + tableOf(level) + " WHERE id = ? AND status = 'active' AND COALESCE(is_sensitive,0)=0")
       .get(memoryId) as { content: string } | undefined;
     if (row) return row.content;
   }
@@ -1092,13 +1010,16 @@ export async function searchSimilar(
   if (!provider) return [];
 
   try {
+    if (!matchesProvider(env, provider)) return [];
     const query = await provider.generate(content);
+    if (query.length !== provider.dimensions || !matchesProvider(env, provider)) return [];
     const limit = Math.max(1, Math.floor(options.limit ?? 5));
     const hits = await searchVectorsAsync(env, query, {
       topK: limit,
       minScore: options.minScore ?? 0.5,
     });
 
+    if (!matchesProvider(env, provider)) return [];
     const out: Array<{ score: number; content: string; memoryId: string }> = [];
     for (const hit of hits) {
       const text = readActiveContent(env, hit.id);

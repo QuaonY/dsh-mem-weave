@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { WeaveService, defaultConfig } from "../src/host/service";
 import { openWeaveDb } from "../src/store/db";
 import { ensureSchema } from "../src/store/migrate";
-import { getMemory } from "../src/store/dao";
+import { getMemory, reviseMemory } from "../src/store/dao";
 import type { MemoryEntry } from "../src/core/types";
 import type { ConflictStatus } from "../src/conflict/types";
 
@@ -106,6 +106,57 @@ describe("Conflict Integration", () => {
 
       const result = await service.detectConflicts();
       expect(result.conflicts.length).toBe(0);
+    });
+  });
+
+  describe("独立裁决撤销", () => {
+    async function setup() {
+      await service.remember({ content: "项目进度是50%", level: "fact" }, "human");
+      await service.remember({ content: "项目进度不是50%", level: "lesson" }, "human");
+      const { id, memory_id_a: a, memory_id_b: b } = (await service.detectConflicts()).conflicts[0];
+      const snapshot = () => [env.db.prepare("SELECT * FROM memory_conflicts WHERE id=?").get(id), getMemory(env, a), getMemory(env, b)];
+      const logs = () => service.undoList().filter(row => row.actor === "judge");
+      return { id, a, b, snapshot, logs };
+    }
+
+    it.each(["keep_a", "keep_b", "merge", "complement", "ignore"] as const)("%s 一次撤销后可重新裁决", async resolution => {
+      const { id, a, b, snapshot, logs } = await setup();
+      const loser = resolution === "keep_b" ? a : b;
+      reviseMemory(env, loser, { status: "stale" }, "human");
+      const before = snapshot();
+      const resolve = () => service.resolveMemoryConflict(id, { resolution, merged_content: "项目进度为六成", actor: "judge" });
+      resolve();
+      expect(logs()).toHaveLength(1);
+      const undoId = logs()[0].id;
+      expect(await service.undo(undoId)).toMatchObject({ ok: true });
+      expect(snapshot()[0]).toEqual(before[0]);
+      for (const i of [1, 2]) expect(snapshot()[i]).toEqual({ ...before[i], updatedAt: expect.any(Number) });
+      resolve();
+      expect(snapshot()[0].resolution).toBe(resolution);
+      if (resolution === "merge") expect(getMemory(env, a)?.content).toBe("项目进度为六成");
+      if (resolution.startsWith("keep") || resolution === "merge") expect(getMemory(env, loser)?.status).toBe("archived");
+      expect(await service.undo(undoId)).toMatchObject({ ok: false });
+      expect(await service.undo(logs()[0].id)).toMatchObject({ ok: true });
+    });
+
+    it.each(["a", "b", "row"])("拒绝覆盖后续修改：%s", async side => {
+      const { id, a, b, snapshot, logs } = await setup();
+      service.resolveMemoryConflict(id, { resolution: "merge", merged_content: "项目进度为六成", actor: "judge" });
+      if (side === "row") env.db.prepare("UPDATE memory_conflicts SET resolved_by='other' WHERE id=?").run(id);
+      else reviseMemory(env, side === "a" ? a : b, { content: "后续修订" }, "human");
+      const after = snapshot();
+      expect(await service.undo(logs()[0].id)).toMatchObject({ ok: false, code: "E_CAS" });
+      expect(snapshot()).toEqual(after);
+      expect(logs()).toHaveLength(1);
+    });
+
+    it("台账写入失败时回滚整次合并", async () => {
+      const { id, snapshot, logs } = await setup();
+      const before = snapshot();
+      env.db.exec("CREATE TEMP TRIGGER fail_log BEFORE INSERT ON undo_log BEGIN SELECT RAISE(ABORT,'fail_log'); END");
+      expect(() => service.resolveMemoryConflict(id, { resolution: "merge", merged_content: "项目进度为六成", actor: "judge" })).toThrow("fail_log");
+      expect(snapshot()).toEqual(before);
+      expect(logs()).toHaveLength(0);
     });
   });
 
@@ -384,7 +435,7 @@ describe("Conflict Integration", () => {
       ).toThrow(/already resolved/);
     });
 
-    it("keep_a/keep_b/merge 都写撤销台账，且 undo 能还原", async () => {
+    it("合并便捷入口只写一条裁决台账，重开失败时撤销也整体回滚", async () => {
       const { mem1, mem2, conflict } = await makeConflict();
       const aIsMem1 = conflict.memory_id_a === mem1.id;
       const kept = aIsMem1 ? mem1 : mem2;
@@ -393,18 +444,15 @@ describe("Conflict Integration", () => {
 
       service.mergeConflictingMemories(conflict.id, "双方核对后确认部署窗口改到周六");
 
-      const rows = env.db
-        .prepare("SELECT id, action, target FROM undo_log WHERE action IN ('memory.update', 'memory.archive') ORDER BY ts")
-        .all() as Array<{ id: string; action: string; target: string }>;
-      const updateRow = rows.find((r) => r.action === "memory.update" && r.target === kept.id);
-      const archiveRow = rows.find((r) => r.action === "memory.archive" && r.target === dropped.id);
-      expect(updateRow).toBeDefined();
-      expect(archiveRow).toBeDefined();
-
-      const u1 = await service.undo(archiveRow!.id, "test");
-      expect(u1.ok).toBe(true);
-      const u2 = await service.undo(updateRow!.id, "test");
-      expect(u2.ok).toBe(true);
+      const rows = service.undoList().filter(r => ["memoryConflict.resolve", "memory.update", "memory.archive"].includes(r.action));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ action: "memoryConflict.resolve", target: String(conflict.id) });
+      env.db.exec("CREATE TEMP TRIGGER stop_reopen BEFORE UPDATE ON memory_conflicts BEGIN SELECT RAISE(IGNORE); END");
+      expect(await service.undo(rows[0].id)).toMatchObject({ ok: false, code: "E_CAS" });
+      expect(getMemory(env, kept.id!)?.content).toBe("双方核对后确认部署窗口改到周六");
+      expect(getMemory(env, dropped.id!)?.status).toBe("archived");
+      env.db.exec("DROP TRIGGER stop_reopen");
+      expect(await service.undo(rows[0].id)).toMatchObject({ ok: true });
 
       expect(getMemory(env, kept.id!)?.content).toBe(beforeContent);
       expect(getMemory(env, dropped.id!)?.status).toBe("active");

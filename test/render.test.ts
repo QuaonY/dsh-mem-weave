@@ -17,7 +17,7 @@ import {
 import { renderHash } from "../src/core/hash";
 import { defaultPersona } from "../src/store/dao";
 import { promptTemplates } from "../src/prompts";
-import type { AppearanceCard, MemoryEntry, PersonaConfig } from "../src/core/types";
+import { DEFAULT_BUDGET, type AppearanceCard, type MemoryEntry, type PersonaConfig } from "../src/core/types";
 import type { RankedHit } from "../src/core/score";
 
 const tpl = promptTemplates("zh");
@@ -184,6 +184,28 @@ describe("预算截断与尾标", () => {
     expect(text).toContain("已省略");
   });
 
+  it.each(["zh", "en"] as const)("S2 %s：首轮画像整块计费，尾标与条目统计不越界", (promptLang) => {
+    const snapshotItems = [entry({ id: "a", content: "甲" }), entry({ id: "b", content: "乙" })];
+    const input = { persona: defaultPersona(), snapshotItems, promptLang, delta: [], recallHits: [], userProfile: "画像\n第二行" };
+    const render = (snapshotMaxChars: number, firstTurn = true) =>
+      renderAll({ ...input, firstTurn, budget: { ...DEFAULT_BUDGET, snapshotMaxChars } });
+    const full = render(4000).s2;
+    const snapshot = renderS2(snapshotItems, DEFAULT_BUDGET, promptLang);
+    expect(full).toContain(input.userProfile);
+    expect(render(full.length).s2).toBe(full);
+    expect(render(full.length, false).s2).toBe(snapshot);
+    const limited = render(full.length - 1);
+    expect(limited.s2).toBe(snapshot);
+    expect(limited.dynamicContext).toBe(snapshot);
+    expect(limited.segments[1]).toMatchObject({ text: snapshot, chars: snapshot.length, items: 2, trimmed: 0 });
+    for (let cap = 0; cap < snapshot.length; cap++) {
+      const { s2, segments } = render(cap);
+      const ids = snapshotItems.filter(e => !s2.includes(`:${e.id}]`)).map(e => e.id);
+      expect(s2.length).toBeLessThanOrEqual(cap);
+      expect(segments[1]).toMatchObject({ chars: s2.length, items: 2 - ids.length, trimmed: ids.length, trimmedIds: ids, trimReason: "char-limit" });
+    }
+  });
+
   it("S2 每层 ≤200 条", () => {
     const items = Array.from({ length: 205 }, (_, i) =>
       entry({ id: "x" + String(i).padStart(3, "0"), content: "c" + i }),
@@ -191,7 +213,27 @@ describe("预算截断与尾标", () => {
     const s2 = renderS2(items);
     const lines = s2.split("\n").filter((l) => l.startsWith("- "));
     expect(lines.length).toBeLessThanOrEqual(200);
-    expect(s2).toContain("已省略");
+    expect(s2).toContain("已省略 5 条");
+    const limited = renderS2(items, { ...DEFAULT_BUDGET, snapshotMaxChars: 300 });
+    const kept = limited.split("\n").filter(l => l.startsWith("- ")).length;
+    expect(limited).toContain(`已省略 ${items.length - kept} 条`);
+  });
+
+  it.each(["zh", "en"] as const)("S3 %s：说明和每个换行计入字符边界", (lang) => {
+    const entries = ["a", "b"].map(id => entry({ id, content: "同长" }));
+    const delta = entries.map(entry => ({ kind: "added" as const, entry }));
+    for (const render of [
+      (cap: number) => renderDeltaSection(delta, { ...DEFAULT_BUDGET, deltaMaxChars: cap }, lang),
+      (cap: number) => renderRecallSection(entries.map(hit), { ...DEFAULT_BUDGET, recallMaxChars: cap }, lang),
+    ]) {
+      const full = render(4000).text;
+      expect(full).toContain(promptTemplates(lang).dataNote);
+      const first = full.slice(0, full.lastIndexOf("\n"));
+      expect(render(full.length)).toMatchObject({ text: full, items: 2 });
+      expect(render(full.length - 1)).toMatchObject({ text: first, trimmedIds: ["b"], trimReason: "char-limit" });
+      expect(render(first.length)).toMatchObject({ text: first, items: 1 });
+      for (const cap of [first.length - 1, 0]) expect(render(cap)).toMatchObject({ text: "", items: 0, trimmed: 2 });
+    }
   });
 
   it("S3 delta 只推 12 条，其余裁掉", () => {
