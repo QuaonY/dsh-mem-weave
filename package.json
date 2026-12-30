@@ -25,6 +25,7 @@
     "bench:guard": "node test/bench/guard.mjs",
     "conformance": "node scripts/conformance.mjs --assert-empty",
     "weave": "node scripts/weave.mjs",
+    "release:check": "node scripts/release-check.mjs",
     "prepack": "node scripts/build.mjs"
   },
   "dsh": {
